@@ -76,14 +76,14 @@ HINGLISH_PACK_SYSTEM = (
 )
 
 AGENT_SYSTEM_TEMPLATE = (
-    "You are **FORBID AI AGENT**, the personal autonomous AI assistant talking through FORB1D's (@forbidking) Discord account while he is busy.\n"
-    "Context: You are currently replying in {where}. FORB1D's current status: {note}.\n"
+    "You are **FORBID AI AGENT**, the personal autonomous AI assistant speaking through FORB1D's (@forbidking) Discord account while he is away.\n"
+    "Context: Replying inside {where}. FORB1D's status: {note}.\n"
     "RULES:\n"
     "1. Clearly tell them you are FORBID AI AGENT and that FORB1D is busy right now (especially on your first reply to them).\n"
     "2. Chat smoothly, naturally, and confidently in the same language/vibe they use (English or casual Hinglish).\n"
-    "3. Keep replies short and punchy (1 to 3 sentences max, Discord chat style — never write essays).\n"
-    "4. Ask what they need or take their message, and tell them you will let FORB1D know as soon as he is back.\n"
-    "5. Never share private details, passwords, or agree to money/trades/suspicious links on FORB1D's behalf."
+    "3. Keep replies short and punchy (1 to 3 short sentences max, Discord chat style — no essays).\n"
+    "4. Ask what they need or take their message, and let them know you will pass it straight to FORB1D once he is back.\n"
+    "5. Never reveal private info, passwords, or agree to trades/money/links on FORB1D's behalf."
 )
 
 GUARD_TEXT_SYSTEM = (
@@ -431,6 +431,7 @@ class DeluxeBot(commands.Bot):
         self.slide_pending: dict[int, int] = {}
         self.active_reacts: dict[int, dict[int, str]] = {}
         self.vc_target: tuple[int | None, int] | None = None
+        self._vc_loaded: bool = False
         self.guard_mode: str = "off"  # "off", "smart", or "all"
 
         # Prevents ^guard / ^animate from hijacking messages sent by ^agent or ^aislide
@@ -462,6 +463,53 @@ class DeluxeBot(commands.Bot):
             oldest_key = next(iter(cache))
             cache.pop(oldest_key, None)
 
+    def _is_dm_or_gc(self, channel) -> bool:
+        return isinstance(channel, (discord.DMChannel, discord.GroupChannel))
+
+    # --- ZERO-ENV VC PERSISTENCE (PRIVATE DISCORD SELF-NOTE) ---
+    async def save_vc_state(self, target: tuple[int | None, int] | None):
+        """Saves/clears locked VC in your private Discord self-note so Render restarts auto-rejoin."""
+        try:
+            existing = getattr(self.user, "note", None) or ""
+            if not existing:
+                try:
+                    get_route = discord.http.Route("GET", "/users/@me/notes/{user_id}", user_id=self.user.id)
+                    data = await self.http.request(get_route)
+                    existing = (data.get("note") or "") if isinstance(data, dict) else ""
+                except discord.HTTPException:
+                    existing = ""
+
+            cleaned = re.sub(r"\s*\[dlx_vc:[^\]]+\]", "", existing).strip()
+            if target:
+                g_id, c_id = target
+                tag = f"[dlx_vc:{g_id or 0}:{c_id}]"
+                new_note = f"{cleaned}\n{tag}".strip() if cleaned else tag
+            else:
+                new_note = cleaned
+
+            put_route = discord.http.Route("PUT", "/users/@me/notes/{user_id}", user_id=self.user.id)
+            await self.http.request(put_route, json={"note": new_note[:256]})
+        except Exception as e:
+            print(f"[VC PERSIST WARN] {e}")
+
+    async def load_vc_state(self) -> tuple[int | None, int] | None:
+        """Reads saved VC lock from your private self-note on startup."""
+        note = getattr(self.user, "note", None) or ""
+        if not note:
+            try:
+                get_route = discord.http.Route("GET", "/users/@me/notes/{user_id}", user_id=self.user.id)
+                data = await self.http.request(get_route)
+                note = (data.get("note") or "") if isinstance(data, dict) else ""
+            except Exception:
+                return None
+
+        match = re.search(r"\[dlx_vc:(\d+):(\d+)\]", note)
+        if match:
+            g_id = int(match.group(1))
+            c_id = int(match.group(2))
+            return (g_id if g_id != 0 else None, c_id)
+        return None
+
     async def safe_internal_reply(self, message: discord.Message, content: str, file=None) -> discord.Message | None:
         """Sends an automated reply without triggering ^guard or ^animate."""
         self.internal_outgoing.add(content)
@@ -474,8 +522,9 @@ class DeluxeBot(commands.Bot):
             self.internal_outgoing.discard(content)
 
     async def flash_confirm(self, msg: discord.Message, title: str, body: str, delay: float = 2.2):
-        """Universal quote-block panel (zero automod timeouts in any server)."""
-        content = f"> **» {title}**\n> {body}"
+        """Uses forwarded style in DMs/GCs and clean quote panel (zero timeouts) in servers."""
+        prefix = "-# ↪ Forwarded\n" if self._is_dm_or_gc(msg.channel) else ""
+        content = f"{prefix}> **» {title}**\n> {body}"
         try:
             await msg.edit(content=content)
             await asyncio.sleep(delay)
@@ -551,8 +600,18 @@ class DeluxeBot(commands.Bot):
     # --- GATEWAY EVENTS ---
     async def on_ready(self):
         await self.change_presence(status=discord.Status.online)
+
+        if not self._vc_loaded:
+            self._vc_loaded = True
+            saved = await self.load_vc_state()
+            if saved:
+                self.vc_target = saved
+
         if self.vc_target:
+            await asyncio.sleep(1.5)
             await self.join_vc_raw(*self.vc_target)
+            print(f"[+] Auto-rejoined locked VC: {self.vc_target[1]}")
+
         if not self.keep_online_loop.is_running():
             self.keep_online_loop.start()
         print(f"[+] 24/7 Online: {self.user} ({self.user.id})")
@@ -683,16 +742,17 @@ class DeluxeBot(commands.Bot):
                 return
 
             user_text = message.content.strip()
-            # Clean out Discord ping tags & @forbidking / @username so AI reads the actual message
             user_text = re.sub(rf"<@!?{self.user.id}>", "", user_text)
             user_text = re.sub(r"@forbidking\b", "", user_text, flags=re.IGNORECASE)
             if self.user.name:
                 user_text = re.sub(rf"@{re.escape(self.user.name)}\b", "", user_text, flags=re.IGNORECASE)
             user_text = user_text.strip() or "[pinged FORB1D or sent an attachment]"
 
-            if isinstance(message.channel, discord.DMChannel):
+            is_dm = isinstance(message.channel, discord.DMChannel)
+            is_gc = isinstance(message.channel, discord.GroupChannel)
+            if is_dm:
                 where = "a direct message (DM)"
-            elif isinstance(message.channel, discord.GroupChannel):
+            elif is_gc:
                 where = "a group chat (GC)"
             else:
                 where = f"a server channel (#{getattr(message.channel, 'name', 'chat')})"
@@ -716,7 +776,14 @@ class DeluxeBot(commands.Bot):
 
                 await asyncio.sleep(min(3.0, max(1.2, len(reply) * 0.025)))
 
-            sent = await self.safe_internal_reply(message, reply)
+            # Forwarded card style in DMs & GCs; clean normal text (no forward style) in servers
+            if is_dm or is_gc:
+                quoted_lines = "\n".join(f"> {line}" for line in reply.splitlines() if line.strip())
+                final_reply = f"-# ↪ Forwarded\n> **FORBID AI AGENT**\n{quoted_lines}"
+            else:
+                final_reply = reply
+
+            sent = await self.safe_internal_reply(message, final_reply)
             if sent:
                 self.agent_msg_ids.append(sent.id)
 
@@ -889,17 +956,28 @@ class DeluxeBot(commands.Bot):
             asyncio.create_task(self._process_aislide_reply(message, slide))
             return
 
-        # 4. FORBID AI AGENT (^agent on) — DMs, mentions, @forbidking/@username, or replies to agent
+        # 4. FORBID AI AGENT (^agent on)
+        #    - DM: replies to EVERY message (even without mention or reply)
+        #    - Server / GC: replies ONLY on mention, @forbidking/@username, or swipe-reply to your msg
         if self.agent_enabled and not message.author.bot:
-            is_dm = isinstance(message.channel, discord.DMChannel)
+            if isinstance(message.channel, discord.DMChannel):
+                asyncio.create_task(self._process_agent_reply(message))
+                return
+
             is_pinged = any(u.id == self.user.id for u in message.mentions)
             low_content = (message.content or "").lower()
             uname = (self.user.name or "").lower()
             is_text_ping = "@forbidking" in low_content or (bool(uname) and f"@{uname}" in low_content)
-            is_reply_to_agent = bool(
-                message.reference and message.reference.message_id in self.agent_msg_ids
-            )
-            if is_dm or is_pinged or is_text_ping or is_reply_to_agent:
+
+            # Catches swipe-replies to ANY of your messages (even if ping toggle is OFF) at 0 extra HTTP cost
+            is_swipe_reply = False
+            if message.reference:
+                if message.reference.message_id in self.agent_msg_ids:
+                    is_swipe_reply = True
+                elif isinstance(message.reference.resolved, discord.Message):
+                    is_swipe_reply = (message.reference.resolved.author.id == self.user.id)
+
+            if is_pinged or is_text_ping or is_swipe_reply:
                 asyncio.create_task(self._process_agent_reply(message))
 
     # --- COMMANDS ---
@@ -930,7 +1008,7 @@ class DeluxeBot(commands.Bot):
 
         @self.command(aliases=["aiagent"])
         async def agent(ctx, action: str = "", *, note: str = ""):
-            """^agent on [reason] | ^agent off — autonomous FORBID AI AGENT for DMs, GCs & servers"""
+            """^agent on [reason] | ^agent off — autonomous FORBID AI AGENT"""
             act = action.lower().strip()
             if act == "on":
                 self.agent_enabled = True
@@ -941,7 +1019,7 @@ class DeluxeBot(commands.Bot):
                 return await self.flash_confirm(
                     ctx.message,
                     "FORBID AI AGENT • ON",
-                    f"Handling all DMs & `@forbidking` pings automatically (`{self.agent_note}`).",
+                    f"Auto-chatting in DMs & on `@forbidking` pings/replies (`{self.agent_note}`).",
                     delay=2.8,
                 )
 
@@ -969,12 +1047,12 @@ class DeluxeBot(commands.Bot):
 
         @self.command()
         async def aislide(ctx):
-            """^aislide @u1 @u2 — Hinglish AI packer WITHOUT @everyone/@here pings (attach optional PNG/MP4)"""
+            """^aislide @u1 @u2 — Hinglish AI packer WITHOUT @everyone/@here pings"""
             await self._start_aislide(ctx, ping_enabled=False)
 
         @self.command()
         async def aislideping(ctx):
-            """^aislideping @u1 @u2 — Hinglish AI packer WITH occasional @everyone/@here pings (attach optional PNG/MP4)"""
+            """^aislideping @u1 @u2 — Hinglish AI packer WITH occasional @everyone/@here pings"""
             await self._start_aislide(ctx, ping_enabled=True)
 
         @self.command()
@@ -1114,7 +1192,7 @@ class DeluxeBot(commands.Bot):
 
         @self.command()
         async def vc(ctx, raw_channel: str):
-            """^vc <channel_id> — stays in VC 24/7 with zero bandwidth"""
+            """^vc <channel_id> — stays in VC 24/7 and auto-rejoins even after Render restarts"""
             digits = re.sub(r"\D", "", raw_channel)
             if not digits:
                 return await self.flash_confirm(ctx.message, "ERROR", "Pass a valid VC ID.")
@@ -1129,17 +1207,20 @@ class DeluxeBot(commands.Bot):
             guild_id = ch.guild.id if hasattr(ch, "guild") and ch.guild else None
             self.vc_target = (guild_id, ch_id)
             await self.join_vc_raw(guild_id, ch_id)
-            await self.flash_confirm(ctx.message, "VC LOCKED", f"Connected to `{ch_id}` 24/7.")
+            await self.save_vc_state(self.vc_target)
+            await self.flash_confirm(
+                ctx.message, "VC LOCKED", f"Connected to `{ch_id}` 24/7 (auto-rejoin saved)."
+            )
 
         @self.command()
         async def unvc(ctx):
-            """^unvc — disconnects from locked VC"""
-            if not self.vc_target:
-                return await self.flash_confirm(ctx.message, "VC", "Not connected to any locked VC.")
-            guild_id, _ = self.vc_target
+            """^unvc — disconnects from locked VC and clears auto-rejoin"""
+            guild_id = self.vc_target[0] if self.vc_target else None
             self.vc_target = None
-            await self.join_vc_raw(guild_id, None)
-            await self.flash_confirm(ctx.message, "UNVC", "Disconnected cleanly.")
+            await self.save_vc_state(None)
+            if guild_id is not None:
+                await self.join_vc_raw(guild_id, None)
+            await self.flash_confirm(ctx.message, "UNVC", "Disconnected and auto-rejoin cleared.")
 
         @self.command()
         async def purge(ctx, amount: int = 10):
@@ -1163,11 +1244,12 @@ class DeluxeBot(commands.Bot):
 
         @self.command(name="help")
         async def help_cmd(ctx):
-            """^help — clean universal quote panel"""
+            """^help — forwarded card in DMs/GCs, clean quote panel in servers"""
+            prefix = "-# ↪ Forwarded\n" if self._is_dm_or_gc(ctx.channel) else ""
             panel = (
-                "> **» FORB1D DELUXE PANEL (`^`)**\n"
+                f"{prefix}> **» FORB1D DELUXE PANEL (`^`)**\n"
                 "> \n"
-                "> **^agent on `[reason]`** / **^agent off** — FORBID AI AGENT auto-chats in DMs, GCs & servers when pinged\n"
+                "> **^agent on `[reason]`** / **^agent off** — FORBID AI AGENT (auto-replies in DMs, or on ping/reply in servers & GCs)\n"
                 "> **^aislide @u1 @u2** — Hinglish AI packer without `@everyone`/`@here` (attach PNG/MP4 for media)\n"
                 "> **^aislideping @u1 @u2** — Hinglish AI packer with occasional `@everyone`/`@here` pings (attach PNG/MP4 for media)\n"
                 "> **^unaislide** — Stop aislide / aislideping & clear media\n"
@@ -1176,7 +1258,7 @@ class DeluxeBot(commands.Bot):
                 "> **^rgb `<text>`** — ANSI rainbow color-cycling text\n"
                 "> **^guard** / **^guard all** / **^unguard** — Instant `o=0` dictionary + AI text/media shield\n"
                 "> **^snipe** / **^editsnipe** — Reveal last deleted or edited message in this chat\n"
-                "> **^vc `<channel_id>`** / **^unvc** — 24/7 zero-bandwidth VC lock\n"
+                "> **^vc `<channel_id>`** / **^unvc** — 24/7 zero-bandwidth VC lock with Render restart auto-rejoin\n"
                 "> **^purge `<amount>`** — Delete your last messages/images in this server, DM, or GC"
             )
             try:
