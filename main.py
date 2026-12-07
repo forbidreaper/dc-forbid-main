@@ -4,6 +4,7 @@ import os
 import random
 import re
 import time
+from collections import deque
 import aiohttp
 import discord
 from discord.ext import commands, tasks
@@ -47,7 +48,7 @@ http_session: aiohttp.ClientSession | None = None
 sync_lock: asyncio.Lock | None = None
 
 
-# --- VARIETY ENGINE (NON-REPETITIVE HUMAN HINGLISH) ---
+# --- PROMPTS & VARIETY ENGINE ---
 ROAST_STYLES = [
     "Delhi street aggression — shred how pathetic their last message was",
     "Mumbai tapori sarcasm — laugh at them like they are a walking meme",
@@ -72,6 +73,17 @@ HINGLISH_PACK_SYSTEM = (
     "4. Mix raw Indian street Hinglish slang (abe, chup kar, nikal, aukaat, rona band kar, shakal dekh, "
     "dimag ghutno mein, bhai tu rehne de, nalla, chapri, bakwas, clown, 2g brain, airball, cope).\n"
     "5. Follow the EXACT requested length and casing (ALL CAPS or lowercase). Output ONLY the roast line."
+)
+
+AGENT_SYSTEM_TEMPLATE = (
+    "You are **FORBID AI AGENT**, the personal autonomous AI assistant talking through FORB1D's (@forbidking) Discord account while he is busy.\n"
+    "Context: You are currently replying in {where}. FORB1D's current status: {note}.\n"
+    "RULES:\n"
+    "1. Clearly tell them you are FORBID AI AGENT and that FORB1D is busy right now (especially on your first reply to them).\n"
+    "2. Chat smoothly, naturally, and confidently in the same language/vibe they use (English or casual Hinglish).\n"
+    "3. Keep replies short and punchy (1 to 3 sentences max, Discord chat style — never write essays).\n"
+    "4. Ask what they need or take their message, and tell them you will let FORB1D know as soon as he is back.\n"
+    "5. Never share private details, passwords, or agree to money/trades/suspicious links on FORB1D's behalf."
 )
 
 GUARD_TEXT_SYSTEM = (
@@ -108,13 +120,11 @@ HEAVY_WORDS = {
     "gadha", "bewakoof", "khatam", "barbaad", "airball", "cooked", "cope"
 }
 
-# 0ms instant ban-risk auto-delete
 INSTANT_BAN_REGEX = re.compile(
     r"\b(kys|kill\s*your\s*self|n[i1!|]+g+[e3a@]+r*s*|f[a@4]+g+[o0]+t+s*|c+p+|doxx)\b",
     re.IGNORECASE,
 )
 
-# 0ms instant bad-word detector (catches stretched/misspelled English + Hinglish)
 ROOT_BAD_REGEX = re.compile(
     r"(f+u+c+k+\w*|b+i+t+c+h+\w*|s+h+i+t+\w*|a+s+s+h+o+l+e+\w*|w+h+o+r+e+\w*|s+l+u+t+\w*|"
     r"r+e+t+a+r+d+\w*|c+u+n+t+\w*|p+u+s+s+y+\w*|b+a+s+t+a+r+d+\w*|"
@@ -152,18 +162,12 @@ def obfuscate_word(word: str) -> str:
 
 
 def smart_mask_text(text: str, mask_all: bool = False) -> str:
-    """
-    mask_all=False: instantly masks detected English/Hinglish bad words.
-    mask_all=True: converts every normal word with o=0 / symbol dictionary.
-    """
     tokens = text.split(" ")
     out = []
     for tok in tokens:
         if tok.startswith(("@", "<@", "<#", "<:", "<a:", "http")):
             out.append(tok)
-        elif mask_all:
-            out.append(obfuscate_word(tok))
-        elif ROOT_BAD_REGEX.search(tok):
+        elif mask_all or ROOT_BAD_REGEX.search(tok):
             out.append(obfuscate_word(tok))
         else:
             out.append(tok)
@@ -171,7 +175,6 @@ def smart_mask_text(text: str, mask_all: bool = False) -> str:
 
 
 def heavy_symbolize(text: str, force_roast_mode: bool = False, force_caps: bool = False) -> str:
-    """Heavily symbolizes all trigger words; in roast mode guarantees 3+ symbolized words."""
     tokens = text.split(" ")
     new_tokens = []
     sym_count = 0
@@ -215,7 +218,6 @@ def format_ago(ts: float) -> str:
 
 # --- LIVE GROQ MODEL AUTO-SYNC & REQUEST ENGINE ---
 async def sync_groq_models() -> tuple[bool, str]:
-    """Pulls live accessible models directly from your Groq account so 404s never happen."""
     global ROAST_MODELS, GUARD_MODELS, VISION_MODEL
     if not GROQ_API_KEY:
         return False, "GROQ_API_KEY env var is missing/empty"
@@ -279,7 +281,7 @@ async def sync_groq_models() -> tuple[bool, str]:
         vision_list = [mid for mid in chat_models if any(v in mid.lower() for v in VISION_HINTS)]
         VISION_MODEL = vision_list[0] if vision_list else ""
 
-        print(f"[GROQ SYNC OK] Roast={ROAST_MODELS} | Guard={GUARD_MODELS} | Vision={VISION_MODEL or 'None'}")
+        print(f"[GROQ SYNC OK] Primary={ROAST_MODELS} | Fast={GUARD_MODELS} | Vision={VISION_MODEL or 'None'}")
         return True, ""
 
 
@@ -303,24 +305,18 @@ def _build_groq_payload(model: str, messages: list, max_out: int, temp: float, i
     return payload
 
 
-async def groq_request(
+async def groq_chat_messages(
     mode: str,
-    system: str,
-    user: str,
-    max_tokens: int = 110,
-    temp: float = 0.9,
+    messages: list[dict],
+    max_tokens: int = 120,
+    temp: float = 0.85,
 ) -> tuple[str | None, str, str]:
-    models = ROAST_MODELS if mode == "roast" else GUARD_MODELS
+    models = ROAST_MODELS if mode in ("roast", "agent") else GUARD_MODELS
     if not models:
         ok, err = await sync_groq_models()
         if not ok:
             return None, "", err
-        models = ROAST_MODELS if mode == "roast" else GUARD_MODELS
-
-    messages = [
-        {"role": "system", "content": system},
-        {"role": "user", "content": user},
-    ]
+        models = ROAST_MODELS if mode in ("roast", "agent") else GUARD_MODELS
 
     last_err = "Unknown error"
     for model in models:
@@ -340,7 +336,7 @@ async def groq_request(
                         last_err = f"Empty output on {model}"
                         continue
                     low = text.lower()
-                    if low.startswith(("i cannot", "i can't", "sorry, i", "as an ai", "i apologize")):
+                    if mode == "roast" and low.startswith(("i cannot", "i can't", "sorry, i", "as an ai", "i apologize")):
                         last_err = f"Refusal on {model}"
                         print(f"[GROQ REFUSAL] {model}: {text[:90]}")
                         continue
@@ -356,6 +352,21 @@ async def groq_request(
             print(f"[GROQ EXCEPTION] {last_err}")
 
     return None, "", last_err
+
+
+async def groq_request(
+    mode: str,
+    system: str,
+    user: str,
+    max_tokens: int = 110,
+    temp: float = 0.9,
+) -> tuple[str | None, str, str]:
+    return await groq_chat_messages(
+        mode,
+        [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        max_tokens=max_tokens,
+        temp=temp,
+    )
 
 
 async def groq_vision_unsafe(image_url: str, caption: str = "") -> bool:
@@ -422,29 +433,47 @@ class DeluxeBot(commands.Bot):
         self.vc_target: tuple[int | None, int] | None = None
         self.guard_mode: str = "off"  # "off", "smart", or "all"
 
+        # Prevents ^guard / ^animate from hijacking messages sent by ^agent or ^aislide
+        self.internal_outgoing: set[str] = set()
+
         # Live ^animate state
         self.animate_enabled: bool = False
         self.animate_task: asyncio.Task | None = None
         self.animate_current: tuple[discord.Message, str] | None = None
 
-        # AFK state
-        self.afk_reason: str | None = None
-        self.afk_since: float = 0.0
-        self.afk_cooldowns: dict[int, float] = {}
+        # FORBID AI AGENT state (^agent on / ^agent off)
+        self.agent_enabled: bool = False
+        self.agent_note: str = "busy right now"
+        self.agent_history: dict[tuple[int, int], list[dict]] = {}
+        self.agent_locks: dict[tuple[int, int], asyncio.Lock] = {}
+        self.agent_cooldowns: dict[tuple[int, int], float] = {}
+        self.agent_msg_ids: deque[int] = deque(maxlen=120)
+        self.agent_contacts: list[str] = []
 
-        # Snipe / EditSnipe caches (capped at 50 channels for zero OOM risk)
+        # Snipe / EditSnipe caches (capped at 50 channels)
         self.sniped_msgs: dict[int, dict] = {}
         self.edit_sniped_msgs: dict[int, dict] = {}
 
         self._register_commands()
 
-    def _store_capped(self, cache: dict[int, dict], channel_id: int, data: dict, limit: int = 50):
-        cache[channel_id] = data
+    def _store_capped(self, cache: dict, key, data, limit: int = 50):
+        cache[key] = data
         if len(cache) > limit:
             oldest_key = next(iter(cache))
             cache.pop(oldest_key, None)
 
-    async def flash_confirm(self, msg: discord.Message, title: str, body: str, delay: float = 2.0):
+    async def safe_internal_reply(self, message: discord.Message, content: str, file=None) -> discord.Message | None:
+        """Sends an automated reply without triggering ^guard or ^animate."""
+        self.internal_outgoing.add(content)
+        try:
+            return await message.reply(content=content, file=file, mention_author=False)
+        except discord.HTTPException:
+            return None
+        finally:
+            await asyncio.sleep(0.15)
+            self.internal_outgoing.discard(content)
+
+    async def flash_confirm(self, msg: discord.Message, title: str, body: str, delay: float = 2.2):
         """Universal quote-block panel (zero automod timeouts in any server)."""
         content = f"> **» {title}**\n> {body}"
         try:
@@ -542,7 +571,6 @@ class DeluxeBot(commands.Bot):
                 await self.join_vc_raw(guild_id, target_ch_id)
 
     async def on_message_delete(self, message: discord.Message):
-        """Caches last deleted message per channel (0 extra bandwidth)."""
         if not message.author or message.author.id == self.user.id:
             return
         text = (message.content or "").strip()[:450]
@@ -561,7 +589,6 @@ class DeluxeBot(commands.Bot):
         )
 
     async def on_message_edit(self, before: discord.Message, after: discord.Message):
-        """Caches last edited message per channel (ignores embed-only edits)."""
         if not before.author or before.author.id == self.user.id:
             return
         old_text = (before.content or "").strip()
@@ -581,19 +608,17 @@ class DeluxeBot(commands.Bot):
 
     @tasks.loop(minutes=5)
     async def keep_online_loop(self):
-        """Keeps account green Online 24/7 and trims stale AFK cooldowns."""
+        """Locks account green Online 24/7 and prunes stale agent cooldowns."""
         if self.is_ready():
             await self.change_presence(status=discord.Status.online)
         now = time.time()
-        for uid in [u for u, ts in self.afk_cooldowns.items() if now - ts > 120]:
-            self.afk_cooldowns.pop(uid, None)
+        for key in [k for k, ts in self.agent_cooldowns.items() if now - ts > 180]:
+            self.agent_cooldowns.pop(key, None)
 
     # --- DUAL-LAYER GUARD ---
     async def _handle_guard(self, message: discord.Message) -> tuple[bool, str]:
-        """0ms built-in o=0 dictionary & ban-delete + Groq AI text & media shield."""
         text = message.content.strip()
 
-        # 1. Zero-download image/MP4 safety scan
         if message.attachments:
             for att in message.attachments:
                 scan_url = get_scan_url(att)
@@ -607,7 +632,6 @@ class DeluxeBot(commands.Bot):
         if not text:
             return False, text
 
-        # 2. 0ms instant ban-risk auto-delete
         if INSTANT_BAN_REGEX.search(text):
             try:
                 await message.delete()
@@ -615,7 +639,6 @@ class DeluxeBot(commands.Bot):
                 pass
             return True, ""
 
-        # 3. 0ms built-in o=0 / symbol dictionary edit
         current_text = text
         local_masked = smart_mask_text(text, mask_all=(self.guard_mode == "all"))
         if local_masked != text:
@@ -625,7 +648,6 @@ class DeluxeBot(commands.Bot):
             except discord.HTTPException:
                 pass
 
-        # 4. AI second layer (catches sneaky spellings or severe context)
         verdict, _, _ = await groq_request("guard", GUARD_TEXT_SYSTEM, text, max_tokens=180, temp=0.1)
         if verdict:
             upper = verdict.upper()
@@ -647,7 +669,111 @@ class DeluxeBot(commands.Bot):
 
         return False, current_text
 
-    # --- AISLIDE WORKER ---
+    # --- FORBID AI AGENT WORKER ---
+    async def _process_agent_reply(self, message: discord.Message):
+        key = (message.channel.id, message.author.id)
+        now = time.time()
+        if now - self.agent_cooldowns.get(key, 0.0) < 3.0:
+            return
+        self.agent_cooldowns[key] = now
+
+        lock = self.agent_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            if not self.agent_enabled:
+                return
+
+            user_text = message.content.strip()
+            # Clean out Discord ping tags & @forbidking / @username so AI reads the actual message
+            user_text = re.sub(rf"<@!?{self.user.id}>", "", user_text)
+            user_text = re.sub(r"@forbidking\b", "", user_text, flags=re.IGNORECASE)
+            if self.user.name:
+                user_text = re.sub(rf"@{re.escape(self.user.name)}\b", "", user_text, flags=re.IGNORECASE)
+            user_text = user_text.strip() or "[pinged FORB1D or sent an attachment]"
+
+            if isinstance(message.channel, discord.DMChannel):
+                where = "a direct message (DM)"
+            elif isinstance(message.channel, discord.GroupChannel):
+                where = "a group chat (GC)"
+            else:
+                where = f"a server channel (#{getattr(message.channel, 'name', 'chat')})"
+
+            history = self.agent_history.get(key, [])
+            system_msg = AGENT_SYSTEM_TEMPLATE.format(where=where, note=self.agent_note)
+            messages = [{"role": "system", "content": system_msg}] + history[-6:] + [
+                {"role": "user", "content": f"{message.author.display_name}: {user_text}"}
+            ]
+
+            await asyncio.sleep(random.uniform(0.6, 1.3))
+
+            async with message.channel.typing():
+                reply, _, err = await groq_chat_messages("agent", messages, max_tokens=130, temp=0.75)
+                if not reply:
+                    print(f"[AGENT ERROR] Groq failed: {err}")
+                    reply = (
+                        f"Yo {message.author.display_name}, I'm **FORBID AI AGENT** — "
+                        f"FORB1D is {self.agent_note} rn. Drop your message here and I'll pass it to him."
+                    )
+
+                await asyncio.sleep(min(3.0, max(1.2, len(reply) * 0.025)))
+
+            sent = await self.safe_internal_reply(message, reply)
+            if sent:
+                self.agent_msg_ids.append(sent.id)
+
+            updated = (history + [
+                {"role": "user", "content": f"{message.author.display_name}: {user_text}"},
+                {"role": "assistant", "content": reply},
+            ])[-6:]
+            self._store_capped(self.agent_history, key, updated, limit=25)
+
+            if message.author.display_name not in self.agent_contacts:
+                self.agent_contacts.append(message.author.display_name)
+                if len(self.agent_contacts) > 20:
+                    self.agent_contacts.pop(0)
+
+    # --- AISLIDE SHARED STARTER & WORKER ---
+    async def _start_aislide(self, ctx, ping_enabled: bool):
+        targets = {u.id for u in ctx.message.mentions if u.id != self.user.id}
+        if not targets:
+            cmd_name = "^aislideping" if ping_enabled else "^aislide"
+            return await self.flash_confirm(
+                ctx.message, "USAGE", f"`{cmd_name} @user1 @user2` (attach optional PNG/MP4)"
+            )
+
+        att = None
+        if ctx.message.attachments:
+            att = ctx.message.attachments[0]
+        elif ctx.message.reference:
+            try:
+                ref = await ctx.channel.fetch_message(ctx.message.reference.message_id)
+                if ref.attachments:
+                    att = ref.attachments[0]
+            except discord.HTTPException:
+                pass
+
+        media_path = None
+        if att and att.size <= 8 * 1024 * 1024:
+            ext = os.path.splitext(att.filename)[1] or ".png"
+            media_path = f"/tmp/dlx_media/{self.user.id}_{ctx.channel.id}{ext}"
+            await att.save(media_path)
+
+        entry = self.active_slides.setdefault(
+            ctx.channel.id, {"targets": set(), "media": None, "recent": [], "ping_enabled": ping_enabled}
+        )
+        entry["targets"].update(targets)
+        entry["ping_enabled"] = ping_enabled
+        if media_path:
+            entry["media"] = media_path
+
+        names = ", ".join(u.display_name for u in ctx.message.mentions if u.id != self.user.id)
+        mode = "MEDIA + PACK" if entry["media"] else "HINGLISH PACK"
+        ping_tag = "PING ON (@everyone/@here)" if ping_enabled else "NO PING"
+        await self.flash_confirm(
+            ctx.message,
+            f"SLIDED • {mode}",
+            f"Locked on `{names}` ({len(entry['targets'])} active) | `{ping_tag}`",
+        )
+
     async def _process_aislide_reply(self, message: discord.Message, slide: dict):
         ch_id = message.channel.id
         if self.slide_pending.get(ch_id, 0) >= 12:
@@ -706,7 +832,11 @@ class DeluxeBot(commands.Bot):
                     if len(slide["recent"]) > 12:
                         slide["recent"].pop(0)
 
-                    ping = random.choice(["@everyone ", "@here "]) if random.random() < 0.25 else ""
+                    # Only ^aislideping triggers occasional @everyone / @here pings
+                    ping = ""
+                    if slide.get("ping_enabled") and random.random() < 0.35:
+                        ping = random.choice(["@everyone ", "@here "])
+
                     final_text = f"{header_prefix}{ping}{roast}"
 
                     await asyncio.sleep(min(3.2, max(1.0, len(roast) * random.uniform(0.03, 0.048))))
@@ -716,10 +846,7 @@ class DeluxeBot(commands.Bot):
                 if media_path and os.path.exists(media_path):
                     file_to_send = discord.File(media_path)
 
-                try:
-                    await message.reply(content=final_text, file=file_to_send, mention_author=False)
-                except discord.HTTPException:
-                    pass
+                await self.safe_internal_reply(message, final_text, file=file_to_send)
         finally:
             self.slide_pending[ch_id] = max(0, self.slide_pending.get(ch_id, 1) - 1)
 
@@ -731,10 +858,8 @@ class DeluxeBot(commands.Bot):
                 await self.process_commands(message)
                 return
 
-            # Auto-disable AFK when you start chatting again
-            if self.afk_reason and (time.time() - self.afk_since) > 3.0:
-                self.afk_reason = None
-                self.afk_cooldowns.clear()
+            if message.content in self.internal_outgoing or message.id in self.agent_msg_ids:
+                return
 
             final_text = message.content
             if self.guard_mode != "off":
@@ -758,33 +883,24 @@ class DeluxeBot(commands.Bot):
                     pass
             asyncio.create_task(_react_later(message, react_map[message.author.id]))
 
-        # 3. ^aislide
+        # 3. ^aislide / ^aislideping (takes priority over AI agent if user is locked)
         slide = self.active_slides.get(message.channel.id)
         if slide and message.author.id in slide["targets"]:
             asyncio.create_task(self._process_aislide_reply(message, slide))
             return
 
-        # 4. ^afk auto-reply (on mention or DM)
-        if self.afk_reason and not message.author.bot:
+        # 4. FORBID AI AGENT (^agent on) — DMs, mentions, @forbidking/@username, or replies to agent
+        if self.agent_enabled and not message.author.bot:
             is_dm = isinstance(message.channel, discord.DMChannel)
             is_pinged = any(u.id == self.user.id for u in message.mentions)
-            if is_dm or is_pinged:
-                now = time.time()
-                if now - self.afk_cooldowns.get(message.author.id, 0.0) >= 30.0:
-                    self.afk_cooldowns[message.author.id] = now
-
-                    async def _send_afk(msg: discord.Message, reason: str, since: float):
-                        try:
-                            async with msg.channel.typing():
-                                await asyncio.sleep(random.uniform(1.0, 1.8))
-                            await msg.reply(
-                                f"> **» AFK ({format_ago(since)})**\n> {reason}",
-                                mention_author=False,
-                            )
-                        except discord.HTTPException:
-                            pass
-
-                    asyncio.create_task(_send_afk(message, self.afk_reason, self.afk_since))
+            low_content = (message.content or "").lower()
+            uname = (self.user.name or "").lower()
+            is_text_ping = "@forbidking" in low_content or (bool(uname) and f"@{uname}" in low_content)
+            is_reply_to_agent = bool(
+                message.reference and message.reference.message_id in self.agent_msg_ids
+            )
+            if is_dm or is_pinged or is_text_ping or is_reply_to_agent:
+                asyncio.create_task(self._process_agent_reply(message))
 
     # --- COMMANDS ---
     def _register_commands(self):
@@ -812,46 +928,58 @@ class DeluxeBot(commands.Bot):
             else:
                 await self.flash_confirm(ctx.message, "GROQ ERROR", f"`{err[:180]}`", delay=8.0)
 
+        @self.command(aliases=["aiagent"])
+        async def agent(ctx, action: str = "", *, note: str = ""):
+            """^agent on [reason] | ^agent off — autonomous FORBID AI AGENT for DMs, GCs & servers"""
+            act = action.lower().strip()
+            if act == "on":
+                self.agent_enabled = True
+                self.agent_note = note.strip() or "busy right now"
+                self.agent_history.clear()
+                self.agent_cooldowns.clear()
+                self.agent_contacts.clear()
+                return await self.flash_confirm(
+                    ctx.message,
+                    "FORBID AI AGENT • ON",
+                    f"Handling all DMs & `@forbidking` pings automatically (`{self.agent_note}`).",
+                    delay=2.8,
+                )
+
+            if act in ("off", "stop"):
+                self.agent_enabled = False
+                contacts = ", ".join(self.agent_contacts[:8]) if self.agent_contacts else "no one"
+                self.agent_history.clear()
+                self.agent_locks.clear()
+                self.agent_cooldowns.clear()
+                self.agent_contacts.clear()
+                return await self.flash_confirm(
+                    ctx.message,
+                    "FORBID AI AGENT • OFF",
+                    f"Agent stopped. Messaged while away: `{contacts}`",
+                    delay=4.5,
+                )
+
+            state = f"ON (`{self.agent_note}`)" if self.agent_enabled else "OFF"
+            await self.flash_confirm(
+                ctx.message,
+                f"FORBID AI AGENT • {state}",
+                "Use `^agent on [optional reason]` or `^agent off`.",
+                delay=3.5,
+            )
+
         @self.command()
         async def aislide(ctx):
-            """^aislide @u1 @u2 (attach optional PNG/MP4)"""
-            targets = {u.id for u in ctx.message.mentions if u.id != self.user.id}
-            if not targets:
-                return await self.flash_confirm(ctx.message, "ERROR", "Mention at least one `@user`.")
+            """^aislide @u1 @u2 — Hinglish AI packer WITHOUT @everyone/@here pings (attach optional PNG/MP4)"""
+            await self._start_aislide(ctx, ping_enabled=False)
 
-            att = None
-            if ctx.message.attachments:
-                att = ctx.message.attachments[0]
-            elif ctx.message.reference:
-                try:
-                    ref = await ctx.channel.fetch_message(ctx.message.reference.message_id)
-                    if ref.attachments:
-                        att = ref.attachments[0]
-                except discord.HTTPException:
-                    pass
-
-            media_path = None
-            if att and att.size <= 8 * 1024 * 1024:
-                ext = os.path.splitext(att.filename)[1] or ".png"
-                media_path = f"/tmp/dlx_media/{self.user.id}_{ctx.channel.id}{ext}"
-                await att.save(media_path)
-
-            entry = self.active_slides.setdefault(
-                ctx.channel.id, {"targets": set(), "media": None, "recent": []}
-            )
-            entry["targets"].update(targets)
-            if media_path:
-                entry["media"] = media_path
-
-            names = ", ".join(u.display_name for u in ctx.message.mentions if u.id != self.user.id)
-            mode = "MEDIA + PACK" if entry["media"] else "HINGLISH PACK"
-            await self.flash_confirm(
-                ctx.message, f"SLIDED • {mode}", f"Locked on `{names}` ({len(entry['targets'])} active)"
-            )
+        @self.command()
+        async def aislideping(ctx):
+            """^aislideping @u1 @u2 — Hinglish AI packer WITH occasional @everyone/@here pings (attach optional PNG/MP4)"""
+            await self._start_aislide(ctx, ping_enabled=True)
 
         @self.command()
         async def unaislide(ctx):
-            """^unaislide — stops aislide and clears media"""
+            """^unaislide — stops both ^aislide and ^aislideping and clears media"""
             removed = self.active_slides.pop(ctx.channel.id, None)
             self.slide_pending.pop(ctx.channel.id, None)
             if removed and removed.get("media") and os.path.exists(removed["media"]):
@@ -863,7 +991,7 @@ class DeluxeBot(commands.Bot):
 
         @self.command()
         async def autoreact(ctx, *args):
-            """^autoreact <emoji> @u1 @u2 (works in any order, or reply to a message)"""
+            """^autoreact <emoji> @u1 @u2 (or reply to a message)"""
             emoji_args = [a for a in args if not re.fullmatch(r"<@!?\d+>", a)]
             if not emoji_args:
                 return await self.flash_confirm(ctx.message, "USAGE", "`^autoreact 💀 @user1 @user2`")
@@ -891,7 +1019,7 @@ class DeluxeBot(commands.Bot):
 
         @self.command()
         async def unautoreact(ctx):
-            """^unautoreact (clears channel) or ^unautoreact @user (removes one)"""
+            """^unautoreact (clears channel) or ^unautoreact @user"""
             react_map = self.active_reacts.get(ctx.channel.id)
             if not react_map:
                 return await self.flash_confirm(ctx.message, "AUTOREACT", "Nothing active in this chat.")
@@ -924,7 +1052,7 @@ class DeluxeBot(commands.Bot):
         @self.command()
         async def rgb(ctx, *, text: str):
             """^rgb <text> — rate-limit-safe ANSI RGB cycle ending on a rainbow block"""
-            colors = ("31", "33", "32", "36", "34", "35")  # Red, Yellow, Green, Cyan, Blue, Magenta
+            colors = ("31", "33", "32", "36", "34", "35")
             for code in colors:
                 try:
                     await ctx.message.edit(content=f"```ansi\n\u001b[1;{code}m{text}\u001b[0m\n```")
@@ -932,7 +1060,6 @@ class DeluxeBot(commands.Bot):
                 except discord.HTTPException:
                     return
 
-            # Final static multi-color rainbow lock
             words = text.split()
             rainbow = " ".join(
                 f"\u001b[1;{colors[i % len(colors)]}m{w}\u001b[0m" for i, w in enumerate(words)
@@ -958,21 +1085,6 @@ class DeluxeBot(commands.Bot):
             """^unguard — disables guard"""
             self.guard_mode = "off"
             await self.flash_confirm(ctx.message, "GUARD OFF", "Account guard stopped.")
-
-        @self.command()
-        async def afk(ctx, *, reason: str = "busy rn, will reply later"):
-            """^afk <reason> — auto-replies to mentions/DMs until you chat again or run ^unafk"""
-            self.afk_reason = reason
-            self.afk_since = time.time()
-            self.afk_cooldowns.clear()
-            await self.flash_confirm(ctx.message, "AFK ON", f"Reason: `{reason}`")
-
-        @self.command()
-        async def unafk(ctx):
-            """^unafk — turns off AFK manually"""
-            self.afk_reason = None
-            self.afk_cooldowns.clear()
-            await self.flash_confirm(ctx.message, "AFK OFF", "Welcome back.")
 
         @self.command()
         async def snipe(ctx):
@@ -1053,25 +1165,23 @@ class DeluxeBot(commands.Bot):
         async def help_cmd(ctx):
             """^help — clean universal quote panel"""
             panel = (
-                "> **» DELUXE PANEL (`^`)**\n"
+                "> **» FORB1D DELUXE PANEL (`^`)**\n"
                 "> \n"
-                "> **^aislide @u1 @u2** — Hinglish AI packer matching CAPS, `#`, length + heavy symbols (attach PNG/MP4 for media)\n"
-                "> **^unaislide** — Stop aislide & clear media\n"
-                "> **^autoreact `<emoji>` @u1 @u2** — Auto-react to targeted users\n"
-                "> **^unautoreact** — Stop autoreact (or pass `@user` to remove one)\n"
-                "> **^animate** — Glitch-dissolve & cyber-decode animation on your latest message\n"
-                "> **^unanimate** — Stop all active animations\n"
+                "> **^agent on `[reason]`** / **^agent off** — FORBID AI AGENT auto-chats in DMs, GCs & servers when pinged\n"
+                "> **^aislide @u1 @u2** — Hinglish AI packer without `@everyone`/`@here` (attach PNG/MP4 for media)\n"
+                "> **^aislideping @u1 @u2** — Hinglish AI packer with occasional `@everyone`/`@here` pings (attach PNG/MP4 for media)\n"
+                "> **^unaislide** — Stop aislide / aislideping & clear media\n"
+                "> **^autoreact `<emoji>` @u1 @u2** / **^unautoreact** — Auto-react to targeted users\n"
+                "> **^animate** / **^unanimate** — Cyber-decode animation on your latest message\n"
                 "> **^rgb `<text>`** — ANSI rainbow color-cycling text\n"
-                "> **^guard** / **^guard all** — Instant `o=0` symbol dictionary + AI text/media shield\n"
-                "> **^unguard** — Turn off guard\n"
-                "> **^afk `<reason>`** / **^unafk** — Auto-reply with typing when pinged or DMed\n"
+                "> **^guard** / **^guard all** / **^unguard** — Instant `o=0` dictionary + AI text/media shield\n"
                 "> **^snipe** / **^editsnipe** — Reveal last deleted or edited message in this chat\n"
                 "> **^vc `<channel_id>`** / **^unvc** — 24/7 zero-bandwidth VC lock\n"
                 "> **^purge `<amount>`** — Delete your last messages/images in this server, DM, or GC"
             )
             try:
                 await ctx.message.edit(content=panel)
-                await asyncio.sleep(14.0)
+                await asyncio.sleep(15.0)
                 await ctx.message.delete()
             except discord.HTTPException:
                 pass
