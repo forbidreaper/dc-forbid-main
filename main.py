@@ -3,6 +3,7 @@ import gc
 import os
 import random
 import re
+import time
 import aiohttp
 import discord
 from discord.ext import commands, tasks
@@ -44,6 +45,7 @@ VISION_HINTS = ("qwen3.8", "vision", "vl", "muse-spark", "scout", "maverick", "p
 os.makedirs("/tmp/dlx_media", exist_ok=True)
 http_session: aiohttp.ClientSession | None = None
 sync_lock: asyncio.Lock | None = None
+
 
 # --- VARIETY ENGINE (NON-REPETITIVE HUMAN HINGLISH) ---
 ROAST_STYLES = [
@@ -87,7 +89,8 @@ GUARD_MEDIA_SYSTEM = (
     "Otherwise reply SAFE. Output ONLY one word: SAFE or UNSAFE."
 )
 
-# --- HEAVY SYMBOLING ENGINE (MANDATORY ANTI-TRIGGER) ---
+
+# --- BUILT-IN SYMBOL DICTIONARY & INSTANT GUARD REGEX ---
 HEAVY_CHAR_MAP = {
     "a": "@", "e": "3", "i": "1", "o": "0", "s": "$", "u": "*", "t": "7"
 }
@@ -105,10 +108,28 @@ HEAVY_WORDS = {
     "gadha", "bewakoof", "khatam", "barbaad", "airball", "cooked", "cope"
 }
 
+# 0ms instant ban-risk auto-delete
+INSTANT_BAN_REGEX = re.compile(
+    r"\b(kys|kill\s*your\s*self|n[i1!|]+g+[e3a@]+r*s*|f[a@4]+g+[o0]+t+s*|c+p+|doxx)\b",
+    re.IGNORECASE,
+)
+
+# 0ms instant bad-word detector (catches stretched/misspelled English + Hinglish)
+ROOT_BAD_REGEX = re.compile(
+    r"(f+u+c+k+\w*|b+i+t+c+h+\w*|s+h+i+t+\w*|a+s+s+h+o+l+e+\w*|w+h+o+r+e+\w*|s+l+u+t+\w*|"
+    r"r+e+t+a+r+d+\w*|c+u+n+t+\w*|p+u+s+s+y+\w*|b+a+s+t+a+r+d+\w*|"
+    r"b+s+d+k+\w*|b+h+o+s+d+\w*|m+a+d+a+r+c+h+o+d+\w*|b+e*h+e*n+c+h+o+d+\w*|"
+    r"c+h+u+t+i+y+\w*|g+a+n+d+u+\w*|l+o+d+u+\w*|l+a+u+d+\w*|r+a+n+d+i+\w*|"
+    r"h+a+r+a+m+i+\w*|k+a+m+i+n+[ae]+\w*|k+u+t+t+[ae]+\w*|j+h+a+n+t+\w*|"
+    r"c+h+i+n+a+l+\w*|t+a+t+t+i+\w*|b+a+k+c+h+o+d+\w*|"
+    r"\b(mc|bc|chut|gand|gaand|dick|cock|ass|suar)\b)",
+    re.IGNORECASE,
+)
+
 
 def obfuscate_word(word: str) -> str:
-    """Applies heavy symbol substitution + zero-width space break to beat automod."""
-    if word.startswith(("@", "<@", "#", "http")):
+    """Built-in o=0, a=@, e=3, i=1, s=$, u=*, t=7 + zero-width space break."""
+    if word.startswith(("@", "<@", "<#", "<:", "<a:", "#", "http")):
         return word
 
     chars = list(word)
@@ -130,15 +151,34 @@ def obfuscate_word(word: str) -> str:
     return res
 
 
+def smart_mask_text(text: str, mask_all: bool = False) -> str:
+    """
+    mask_all=False: instantly masks detected English/Hinglish bad words.
+    mask_all=True: converts every normal word with o=0 / symbol dictionary.
+    """
+    tokens = text.split(" ")
+    out = []
+    for tok in tokens:
+        if tok.startswith(("@", "<@", "<#", "<:", "<a:", "http")):
+            out.append(tok)
+        elif mask_all:
+            out.append(obfuscate_word(tok))
+        elif ROOT_BAD_REGEX.search(tok):
+            out.append(obfuscate_word(tok))
+        else:
+            out.append(tok)
+    return " ".join(out)
+
+
 def heavy_symbolize(text: str, force_roast_mode: bool = False, force_caps: bool = False) -> str:
-    """Heavily symbolizes all risky words; in roast mode guarantees 3+ symbolized words."""
+    """Heavily symbolizes all trigger words; in roast mode guarantees 3+ symbolized words."""
     tokens = text.split(" ")
     new_tokens = []
     sym_count = 0
 
     for tok in tokens:
         clean = re.sub(r"[^a-zA-Z]", "", tok).lower()
-        if clean in HEAVY_WORDS:
+        if clean in HEAVY_WORDS or ROOT_BAD_REGEX.search(tok):
             new_tokens.append(obfuscate_word(tok))
             sym_count += 1
         else:
@@ -149,7 +189,7 @@ def heavy_symbolize(text: str, force_roast_mode: bool = False, force_caps: bool 
             i for i, t in enumerate(new_tokens)
             if len(re.sub(r"[^a-zA-Z]", "", t)) >= 4
             and "\u200b" not in t
-            and not t.startswith(("@", "<@", "#", "http"))
+            and not t.startswith(("@", "<@", "<#", "#", "http"))
         ]
         random.shuffle(candidates)
         for i in candidates[: max(3 - sym_count, 1)]:
@@ -160,6 +200,17 @@ def heavy_symbolize(text: str, force_roast_mode: bool = False, force_caps: bool 
         result = result.upper()
         result = result.replace("@EVERYONE", "@everyone").replace("@HERE", "@here")
     return result
+
+
+def format_ago(ts: float) -> str:
+    secs = max(0, int(time.time() - ts))
+    if secs < 60:
+        return f"{secs}s"
+    mins, secs = divmod(secs, 60)
+    if mins < 60:
+        return f"{mins}m {secs}s"
+    hrs, mins = divmod(mins, 60)
+    return f"{hrs}h {mins}m"
 
 
 # --- LIVE GROQ MODEL AUTO-SYNC & REQUEST ENGINE ---
@@ -204,7 +255,7 @@ async def sync_groq_models() -> tuple[bool, str]:
         def roast_rank(mid: str) -> int:
             m = mid.lower()
             if "qwen3.8" in m:
-                return 0  # Best Hinglish + supports reasoning_effort="none"
+                return 0
             if "gpt-oss-120b" in m:
                 return 1
             if "gpt-oss-20b" in m:
@@ -216,9 +267,9 @@ async def sync_groq_models() -> tuple[bool, str]:
         def guard_rank(mid: str) -> int:
             m = mid.lower()
             if "qwen3.8" in m:
-                return 0  # Instant in non-thinking mode
+                return 0
             if "gpt-oss-20b" in m:
-                return 1  # ~1000 tps
+                return 1
             if "gpt-oss-120b" in m:
                 return 2
             return 3
@@ -233,14 +284,12 @@ async def sync_groq_models() -> tuple[bool, str]:
 
 
 def _build_groq_payload(model: str, messages: list, max_out: int, temp: float, is_roast: bool = False) -> dict:
-    """Applies model-specific Groq tuning (Qwen3.8 non-thinking, GPT-OSS low reasoning)."""
     m = model.lower()
     payload: dict = {
         "model": model,
         "messages": messages,
         "temperature": min(temp, 1.0),
     }
-
     if "qwen3.8" in m or "qwen3" in m:
         payload["reasoning_effort"] = "none"
         payload["max_completion_tokens"] = max_out
@@ -248,11 +297,9 @@ def _build_groq_payload(model: str, messages: list, max_out: int, temp: float, i
             payload["presence_penalty"] = 1.2
     elif "gpt-oss" in m:
         payload["reasoning_effort"] = "low"
-        # GPT-OSS counts reasoning tokens inside max_completion_tokens
         payload["max_completion_tokens"] = max(max_out + 280, 420)
     else:
         payload["max_completion_tokens"] = max_out
-
     return payload
 
 
@@ -263,10 +310,6 @@ async def groq_request(
     max_tokens: int = 110,
     temp: float = 0.9,
 ) -> tuple[str | None, str, str]:
-    """
-    Returns (reply_text, model_used, error_reason).
-    mode = 'roast' or 'guard'. Auto-syncs models if empty and fails over cleanly.
-    """
     models = ROAST_MODELS if mode == "roast" else GUARD_MODELS
     if not models:
         ok, err = await sync_groq_models()
@@ -295,7 +338,6 @@ async def groq_request(
                     text = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
                     if not text:
                         last_err = f"Empty output on {model}"
-                        print(f"[GROQ EMPTY] {model} returned blank content")
                         continue
                     low = text.lower()
                     if low.startswith(("i cannot", "i can't", "sorry, i", "as an ai", "i apologize")):
@@ -308,7 +350,7 @@ async def groq_request(
                     last_err = f"HTTP {resp.status} ({model}): {body}"
                     print(f"[GROQ ERROR] {last_err}")
                     if resp.status == 401:
-                        return None, model, f"HTTP 401 Invalid GROQ_API_KEY"
+                        return None, model, "HTTP 401 Invalid GROQ_API_KEY"
         except Exception as e:
             last_err = f"{type(e).__name__} ({model}): {e}"
             print(f"[GROQ EXCEPTION] {last_err}")
@@ -317,7 +359,6 @@ async def groq_request(
 
 
 async def groq_vision_unsafe(image_url: str, caption: str = "") -> bool:
-    """Zero-download image/MP4 safety scan using Groq's active vision model (Qwen3.8-27B)."""
     if not VISION_MODEL:
         await sync_groq_models()
     if not GROQ_API_KEY or not http_session or not VISION_MODEL:
@@ -373,21 +414,38 @@ class DeluxeBot(commands.Bot):
             chunk_guilds_at_startup=False,  # Cuts ~80% Gateway bandwidth
             max_messages=40,                # Prevents RAM creep / OOM
         )
+        # Core feature states
         self.active_slides: dict[int, dict] = {}
         self.slide_locks: dict[int, asyncio.Lock] = {}
         self.slide_pending: dict[int, int] = {}
+        self.active_reacts: dict[int, dict[int, str]] = {}
         self.vc_target: tuple[int | None, int] | None = None
-        self.guard_enabled: bool = False
+        self.guard_mode: str = "off"  # "off", "smart", or "all"
 
         # Live ^animate state
         self.animate_enabled: bool = False
         self.animate_task: asyncio.Task | None = None
         self.animate_current: tuple[discord.Message, str] | None = None
 
+        # AFK state
+        self.afk_reason: str | None = None
+        self.afk_since: float = 0.0
+        self.afk_cooldowns: dict[int, float] = {}
+
+        # Snipe / EditSnipe caches (capped at 50 channels for zero OOM risk)
+        self.sniped_msgs: dict[int, dict] = {}
+        self.edit_sniped_msgs: dict[int, dict] = {}
+
         self._register_commands()
 
+    def _store_capped(self, cache: dict[int, dict], channel_id: int, data: dict, limit: int = 50):
+        cache[channel_id] = data
+        if len(cache) > limit:
+            oldest_key = next(iter(cache))
+            cache.pop(oldest_key, None)
+
     async def flash_confirm(self, msg: discord.Message, title: str, body: str, delay: float = 2.0):
-        """Universal quote-block panel (works in ALL servers with zero automod timeouts)."""
+        """Universal quote-block panel (zero automod timeouts in any server)."""
         content = f"> **» {title}**\n> {body}"
         try:
             await msg.edit(content=content)
@@ -418,10 +476,7 @@ class DeluxeBot(commands.Bot):
                 pass
 
     async def _run_cyber_animation(self, msg: discord.Message, full_text: str):
-        """
-        Glitch-Dissolve -> Matrix Cyber-Decode -> Typewriter Cursor -> Clean Lock.
-        Rate-limit safe (1.25s spacing). Automatically restores text when stopped.
-        """
+        """Glitch-Dissolve -> Matrix Cyber-Decode -> Typewriter Cursor -> Clean Lock."""
         self.animate_current = (msg, full_text)
         n = len(full_text)
         if n <= 1:
@@ -438,14 +493,12 @@ class DeluxeBot(commands.Bot):
 
         try:
             while True:
-                # Stage 1: Glitch dissolve down
                 for idx, length in enumerate(down_lens):
                     await asyncio.sleep(1.25)
                     tail = glitch_blocks[idx % len(glitch_blocks)]
                     chunk = full_text[:length].rstrip() or full_text[0]
                     await msg.edit(content=f"{chunk} {tail}")
 
-                # Stage 2: Matrix cyber-decode sweep
                 for length in decode_lens:
                     await asyncio.sleep(1.25)
                     decoded = full_text[:length]
@@ -453,7 +506,6 @@ class DeluxeBot(commands.Bot):
                     scrambled = "".join(random.choice(cipher_chars) for _ in range(rem_len))
                     await msg.edit(content=f"{decoded}{scrambled} ▌")
 
-                # Stage 3: Clean lock
                 await asyncio.sleep(1.25)
                 await msg.edit(content=full_text)
                 await asyncio.sleep(2.4)
@@ -463,10 +515,11 @@ class DeluxeBot(commands.Bot):
             self.animate_current = None
 
     async def join_vc_raw(self, guild_id: int | None, channel_id: int | None):
-        """Raw Gateway Opcode 4: 24/7 VC connection with 0 UDP bandwidth and 0 PyNaCl RAM."""
+        """Raw Gateway Opcode 4: 24/7 VC connection with ~0 KB/s bandwidth & 0 PyNaCl RAM."""
         if self.ws:
             await self.ws.voice_state(guild_id, channel_id, self_mute=True, self_deaf=True)
 
+    # --- GATEWAY EVENTS ---
     async def on_ready(self):
         await self.change_presence(status=discord.Status.online)
         if self.vc_target:
@@ -488,15 +541,59 @@ class DeluxeBot(commands.Bot):
             if self.vc_target == (guild_id, target_ch_id):
                 await self.join_vc_raw(guild_id, target_ch_id)
 
-    @tasks.loop(minutes=20)
+    async def on_message_delete(self, message: discord.Message):
+        """Caches last deleted message per channel (0 extra bandwidth)."""
+        if not message.author or message.author.id == self.user.id:
+            return
+        text = (message.content or "").strip()[:450]
+        att_url = message.attachments[0].proxy_url if message.attachments else ""
+        if not text and not att_url:
+            return
+        self._store_capped(
+            self.sniped_msgs,
+            message.channel.id,
+            {
+                "author": message.author.display_name,
+                "content": text or "[Attachment only]",
+                "attachment": att_url,
+                "time": time.time(),
+            },
+        )
+
+    async def on_message_edit(self, before: discord.Message, after: discord.Message):
+        """Caches last edited message per channel (ignores embed-only edits)."""
+        if not before.author or before.author.id == self.user.id:
+            return
+        old_text = (before.content or "").strip()
+        new_text = (after.content or "").strip()
+        if not old_text or old_text == new_text:
+            return
+        self._store_capped(
+            self.edit_sniped_msgs,
+            before.channel.id,
+            {
+                "author": before.author.display_name,
+                "before": old_text[:300],
+                "after": new_text[:300],
+                "time": time.time(),
+            },
+        )
+
+    @tasks.loop(minutes=5)
     async def keep_online_loop(self):
+        """Keeps account green Online 24/7 and trims stale AFK cooldowns."""
         if self.is_ready():
             await self.change_presence(status=discord.Status.online)
+        now = time.time()
+        for uid in [u for u, ts in self.afk_cooldowns.items() if now - ts > 120]:
+            self.afk_cooldowns.pop(uid, None)
 
+    # --- DUAL-LAYER GUARD ---
     async def _handle_guard(self, message: discord.Message) -> tuple[bool, str]:
-        """AI-powered guard with heavy symboling + unsafe image/MP4 auto-delete."""
+        """0ms built-in o=0 dictionary & ban-delete + Groq AI text & media shield."""
         text = message.content.strip()
 
+        # 1. Zero-download image/MP4 safety scan
         if message.attachments:
             for att in message.attachments:
                 scan_url = get_scan_url(att)
@@ -510,6 +607,25 @@ class DeluxeBot(commands.Bot):
         if not text:
             return False, text
 
+        # 2. 0ms instant ban-risk auto-delete
+        if INSTANT_BAN_REGEX.search(text):
+            try:
+                await message.delete()
+            except discord.HTTPException:
+                pass
+            return True, ""
+
+        # 3. 0ms built-in o=0 / symbol dictionary edit
+        current_text = text
+        local_masked = smart_mask_text(text, mask_all=(self.guard_mode == "all"))
+        if local_masked != text:
+            try:
+                await message.edit(content=local_masked)
+                current_text = local_masked
+            except discord.HTTPException:
+                pass
+
+        # 4. AI second layer (catches sneaky spellings or severe context)
         verdict, _, _ = await groq_request("guard", GUARD_TEXT_SYSTEM, text, max_tokens=180, temp=0.1)
         if verdict:
             upper = verdict.upper()
@@ -519,30 +635,21 @@ class DeluxeBot(commands.Bot):
                 except discord.HTTPException:
                     pass
                 return True, ""
-            if upper.startswith("PROTECT:"):
+            if upper.startswith("PROTECT:") and self.guard_mode == "smart":
                 ai_protected = verdict.split(":", 1)[1].strip()
-                final_protected = heavy_symbolize(ai_protected, force_roast_mode=False)
-                if final_protected and final_protected != text:
+                final_protected = smart_mask_text(ai_protected, mask_all=False)
+                if final_protected and final_protected != current_text:
                     try:
                         await message.edit(content=final_protected)
-                        return False, final_protected
+                        current_text = final_protected
                     except discord.HTTPException:
-                        return False, text
+                        pass
 
-        # Local heavy-symbol fallback
-        local_check = heavy_symbolize(text, force_roast_mode=False)
-        if local_check != text:
-            try:
-                await message.edit(content=local_check)
-                return False, local_check
-            except discord.HTTPException:
-                pass
+        return False, current_text
 
-        return False, text
-
+    # --- AISLIDE WORKER ---
     async def _process_aislide_reply(self, message: discord.Message, slide: dict):
         ch_id = message.channel.id
-        # Anti-OOM cap: prevents 500-message spam raids from flooding memory
         if self.slide_pending.get(ch_id, 0) >= 12:
             return
 
@@ -585,7 +692,7 @@ class DeluxeBot(commands.Bot):
                 await asyncio.sleep(random.uniform(0.4, 0.9))
 
                 async with message.channel.typing():
-                    roast, used_model, err = await groq_request(
+                    roast, _, err = await groq_request(
                         "roast", HINGLISH_PACK_SYSTEM, user_prompt, max_tokens=max_tok, temp=0.95
                     )
                     if not roast:
@@ -616,14 +723,21 @@ class DeluxeBot(commands.Bot):
         finally:
             self.slide_pending[ch_id] = max(0, self.slide_pending.get(ch_id, 1) - 1)
 
+    # --- MESSAGE ROUTER ---
     async def on_message(self, message: discord.Message):
+        # 1. Your own messages
         if message.author.id == self.user.id:
             if message.content.startswith("^"):
                 await self.process_commands(message)
                 return
 
+            # Auto-disable AFK when you start chatting again
+            if self.afk_reason and (time.time() - self.afk_since) > 3.0:
+                self.afk_reason = None
+                self.afk_cooldowns.clear()
+
             final_text = message.content
-            if self.guard_enabled:
+            if self.guard_mode != "off":
                 deleted, final_text = await self._handle_guard(message)
                 if deleted:
                     return
@@ -633,14 +747,50 @@ class DeluxeBot(commands.Bot):
                 self.animate_task = asyncio.create_task(self._run_cyber_animation(message, final_text))
             return
 
+        # 2. ^autoreact
+        react_map = self.active_reacts.get(message.channel.id)
+        if react_map and message.author.id in react_map:
+            async def _react_later(msg, emj):
+                await asyncio.sleep(random.uniform(0.35, 0.85))
+                try:
+                    await msg.add_reaction(emj)
+                except discord.HTTPException:
+                    pass
+            asyncio.create_task(_react_later(message, react_map[message.author.id]))
+
+        # 3. ^aislide
         slide = self.active_slides.get(message.channel.id)
         if slide and message.author.id in slide["targets"]:
             asyncio.create_task(self._process_aislide_reply(message, slide))
+            return
 
+        # 4. ^afk auto-reply (on mention or DM)
+        if self.afk_reason and not message.author.bot:
+            is_dm = isinstance(message.channel, discord.DMChannel)
+            is_pinged = any(u.id == self.user.id for u in message.mentions)
+            if is_dm or is_pinged:
+                now = time.time()
+                if now - self.afk_cooldowns.get(message.author.id, 0.0) >= 30.0:
+                    self.afk_cooldowns[message.author.id] = now
+
+                    async def _send_afk(msg: discord.Message, reason: str, since: float):
+                        try:
+                            async with msg.channel.typing():
+                                await asyncio.sleep(random.uniform(1.0, 1.8))
+                            await msg.reply(
+                                f"> **» AFK ({format_ago(since)})**\n> {reason}",
+                                mention_author=False,
+                            )
+                        except discord.HTTPException:
+                            pass
+
+                    asyncio.create_task(_send_afk(message, self.afk_reason, self.afk_since))
+
+    # --- COMMANDS ---
     def _register_commands(self):
         @self.command()
         async def testai(ctx):
-            """^testai — syncs live Groq models & verifies real AI output"""
+            """Hidden command — syncs live Groq models & tests a reply"""
             ok, sync_err = await sync_groq_models()
             if not ok:
                 return await self.flash_confirm(ctx.message, "GROQ SYNC ERROR", f"`{sync_err[:180]}`", delay=8.0)
@@ -712,12 +862,57 @@ class DeluxeBot(commands.Bot):
             await self.flash_confirm(ctx.message, "UNSLIDED", "Target lock and media cleared.")
 
         @self.command()
+        async def autoreact(ctx, *args):
+            """^autoreact <emoji> @u1 @u2 (works in any order, or reply to a message)"""
+            emoji_args = [a for a in args if not re.fullmatch(r"<@!?\d+>", a)]
+            if not emoji_args:
+                return await self.flash_confirm(ctx.message, "USAGE", "`^autoreact 💀 @user1 @user2`")
+            emoji = emoji_args[0]
+
+            targets = {u.id for u in ctx.message.mentions if u.id != self.user.id}
+            if not targets and ctx.message.reference:
+                try:
+                    ref = await ctx.channel.fetch_message(ctx.message.reference.message_id)
+                    if ref.author.id != self.user.id:
+                        targets.add(ref.author.id)
+                except discord.HTTPException:
+                    pass
+
+            if not targets:
+                return await self.flash_confirm(ctx.message, "ERROR", "Mention `@user` or reply to their message.")
+
+            react_map = self.active_reacts.setdefault(ctx.channel.id, {})
+            for uid in targets:
+                react_map[uid] = emoji
+
+            await self.flash_confirm(
+                ctx.message, "AUTOREACT ON", f"Reacting {emoji} on {len(targets)} target(s)."
+            )
+
+        @self.command()
+        async def unautoreact(ctx):
+            """^unautoreact (clears channel) or ^unautoreact @user (removes one)"""
+            react_map = self.active_reacts.get(ctx.channel.id)
+            if not react_map:
+                return await self.flash_confirm(ctx.message, "AUTOREACT", "Nothing active in this chat.")
+
+            if ctx.message.mentions:
+                for u in ctx.message.mentions:
+                    react_map.pop(u.id, None)
+                if not react_map:
+                    self.active_reacts.pop(ctx.channel.id, None)
+                return await self.flash_confirm(ctx.message, "AUTOREACT UPDATED", "Removed mentioned user(s).")
+
+            self.active_reacts.pop(ctx.channel.id, None)
+            await self.flash_confirm(ctx.message, "AUTOREACT OFF", "Cleared all targets in this chat.")
+
+        @self.command()
         async def animate(ctx, *, text: str = None):
             """^animate — toggles glitch-dissolve & cyber-decode animation on your latest message"""
             self.animate_enabled = True
             await self.flash_confirm(ctx.message, "ANIMATE ON", "Cyber-decode active on your latest message.")
             if text:
-                await ctx.send(text)  # on_message picks this up cleanly (zero double-task race)
+                await ctx.send(text)
 
         @self.command()
         async def unanimate(ctx):
@@ -725,6 +920,85 @@ class DeluxeBot(commands.Bot):
             self.animate_enabled = False
             await self.stop_active_animation()
             await self.flash_confirm(ctx.message, "ANIMATE OFF", "All animations stopped cleanly.")
+
+        @self.command()
+        async def rgb(ctx, *, text: str):
+            """^rgb <text> — rate-limit-safe ANSI RGB cycle ending on a rainbow block"""
+            colors = ("31", "33", "32", "36", "34", "35")  # Red, Yellow, Green, Cyan, Blue, Magenta
+            for code in colors:
+                try:
+                    await ctx.message.edit(content=f"```ansi\n\u001b[1;{code}m{text}\u001b[0m\n```")
+                    await asyncio.sleep(1.3)
+                except discord.HTTPException:
+                    return
+
+            # Final static multi-color rainbow lock
+            words = text.split()
+            rainbow = " ".join(
+                f"\u001b[1;{colors[i % len(colors)]}m{w}\u001b[0m" for i, w in enumerate(words)
+            )
+            try:
+                await ctx.message.edit(content=f"```ansi\n{rainbow}\n```")
+            except discord.HTTPException:
+                pass
+
+        @self.command()
+        async def guard(ctx, mode: str = "smart"):
+            """^guard (auto-masks bad words + AI) | ^guard all (o=0 symbol mode on every message)"""
+            self.guard_mode = "all" if mode.lower() in ("all", "heavy", "full") else "smart"
+            desc = (
+                "Full `o=0` symbol dictionary + AI delete shield active."
+                if self.guard_mode == "all"
+                else "Instant bad-word `o=0` dictionary + AI text/media shield active."
+            )
+            await self.flash_confirm(ctx.message, f"GUARD ON ({self.guard_mode.upper()})", desc)
+
+        @self.command()
+        async def unguard(ctx):
+            """^unguard — disables guard"""
+            self.guard_mode = "off"
+            await self.flash_confirm(ctx.message, "GUARD OFF", "Account guard stopped.")
+
+        @self.command()
+        async def afk(ctx, *, reason: str = "busy rn, will reply later"):
+            """^afk <reason> — auto-replies to mentions/DMs until you chat again or run ^unafk"""
+            self.afk_reason = reason
+            self.afk_since = time.time()
+            self.afk_cooldowns.clear()
+            await self.flash_confirm(ctx.message, "AFK ON", f"Reason: `{reason}`")
+
+        @self.command()
+        async def unafk(ctx):
+            """^unafk — turns off AFK manually"""
+            self.afk_reason = None
+            self.afk_cooldowns.clear()
+            await self.flash_confirm(ctx.message, "AFK OFF", "Welcome back.")
+
+        @self.command()
+        async def snipe(ctx):
+            """^snipe — shows the last deleted message in this channel"""
+            data = self.sniped_msgs.get(ctx.channel.id)
+            if not data:
+                return await self.flash_confirm(ctx.message, "SNIPE", "Nothing deleted in this chat recently.")
+
+            body = f"**{data['author']}** ({format_ago(data['time'])} ago):\n> {data['content']}"
+            if data["attachment"]:
+                body += f"\n> Media: {data['attachment']}"
+            await self.flash_confirm(ctx.message, "SNIPED", body, delay=10.0)
+
+        @self.command(aliases=["esnipe"])
+        async def editsnipe(ctx):
+            """^editsnipe — shows the last edited message (before & after) in this channel"""
+            data = self.edit_sniped_msgs.get(ctx.channel.id)
+            if not data:
+                return await self.flash_confirm(ctx.message, "EDITSNIPE", "Nothing edited in this chat recently.")
+
+            body = (
+                f"**{data['author']}** ({format_ago(data['time'])} ago):\n"
+                f"> **Before:** {data['before']}\n"
+                f"> **After:** {data['after']}"
+            )
+            await self.flash_confirm(ctx.message, "EDIT SNIPED", body, delay=10.0)
 
         @self.command()
         async def vc(ctx, raw_channel: str):
@@ -756,18 +1030,6 @@ class DeluxeBot(commands.Bot):
             await self.flash_confirm(ctx.message, "UNVC", "Disconnected cleanly.")
 
         @self.command()
-        async def guard(ctx):
-            """^guard — AI heavy-symbol shield + unsafe image/MP4 auto-delete"""
-            self.guard_enabled = True
-            await self.flash_confirm(ctx.message, "GUARD ON", "AI heavy-symbol shield & media guard active.")
-
-        @self.command()
-        async def unguard(ctx):
-            """^unguard — disables AI guard"""
-            self.guard_enabled = False
-            await self.flash_confirm(ctx.message, "GUARD OFF", "Account guard stopped.")
-
-        @self.command()
         async def purge(ctx, amount: int = 10):
             """^purge <amount> — deletes your last messages/images in any Server, DM, or GC"""
             amount = max(1, min(amount, 200))
@@ -789,24 +1051,27 @@ class DeluxeBot(commands.Bot):
 
         @self.command(name="help")
         async def help_cmd(ctx):
-            """^help — clean universal quote panel (zero automod timeouts)"""
+            """^help — clean universal quote panel"""
             panel = (
                 "> **» DELUXE PANEL (`^`)**\n"
                 "> \n"
                 "> **^aislide @u1 @u2** — Hinglish AI packer matching CAPS, `#`, length + heavy symbols (attach PNG/MP4 for media)\n"
                 "> **^unaislide** — Stop aislide & clear media\n"
+                "> **^autoreact `<emoji>` @u1 @u2** — Auto-react to targeted users\n"
+                "> **^unautoreact** — Stop autoreact (or pass `@user` to remove one)\n"
                 "> **^animate** — Glitch-dissolve & cyber-decode animation on your latest message\n"
                 "> **^unanimate** — Stop all active animations\n"
-                "> **^guard** — AI heavy-symbol protector + unsafe text/media auto-delete\n"
+                "> **^rgb `<text>`** — ANSI rainbow color-cycling text\n"
+                "> **^guard** / **^guard all** — Instant `o=0` symbol dictionary + AI text/media shield\n"
                 "> **^unguard** — Turn off guard\n"
-                "> **^vc `<channel_id>`** — 24/7 zero-bandwidth VC lock\n"
-                "> **^unvc** — Disconnect from VC\n"
-                "> **^purge `<amount>`** — Delete your last messages/images in this server, DM, or GC\n"
-                "> **^testai** — Sync live Groq models & test AI"
+                "> **^afk `<reason>`** / **^unafk** — Auto-reply with typing when pinged or DMed\n"
+                "> **^snipe** / **^editsnipe** — Reveal last deleted or edited message in this chat\n"
+                "> **^vc `<channel_id>`** / **^unvc** — 24/7 zero-bandwidth VC lock\n"
+                "> **^purge `<amount>`** — Delete your last messages/images in this server, DM, or GC"
             )
             try:
                 await ctx.message.edit(content=panel)
-                await asyncio.sleep(12.0)
+                await asyncio.sleep(14.0)
                 await ctx.message.delete()
             except discord.HTTPException:
                 pass
@@ -816,10 +1081,12 @@ class DeluxeBot(commands.Bot):
 async def health_check(_):
     return web.Response(text="OK")
 
+
 async def global_gc_loop():
     while True:
         await asyncio.sleep(1200)
         gc.collect()
+
 
 async def run_bot(token: str):
     bot = DeluxeBot()
@@ -827,6 +1094,7 @@ async def run_bot(token: str):
         await bot.start(token)
     except Exception as e:
         print(f"[!] Token error: {e}")
+
 
 async def main():
     global http_session, sync_lock
@@ -848,6 +1116,7 @@ async def main():
 
     asyncio.create_task(global_gc_loop())
     await asyncio.gather(*(run_bot(t) for t in tokens))
+
 
 if __name__ == "__main__":
     asyncio.run(main())
