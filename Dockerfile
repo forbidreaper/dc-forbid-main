@@ -1,6 +1,5 @@
 FROM python:3.11-slim
 
-# Prevents glibc memory fragmentation / OOM kills on 512MB Render containers
 ENV MALLOC_ARENA_MAX=2 \
     PYTHONOPTIMIZE=2 \
     PYTHONDONTWRITEBYTECODE=1
