@@ -16,7 +16,7 @@ except ImportError:
 
 # --- ONLY 2 ENV VARIABLES NEEDED ---
 RAW_TOKENS = os.getenv("DISCORD_TOKENS", "")
-GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip().strip('"').strip("'")
 PORT = int(os.getenv("PORT", 8080))
 
 # 70B for unmatched human Hinglish roasts; 8B for ultra-fast ~200ms guard
@@ -150,17 +150,19 @@ def heavy_symbolize(text: str, force_roast_mode: bool = False, force_caps: bool 
     return result
 
 
-# --- GROQ API HELPERS ---
 async def groq_chat(
     model: str,
     system: str,
     user: str,
     max_tokens: int = 90,
-    temp: float = 0.95,
-    penalties: bool = False,
+    temp: float = 0.9,
 ) -> str | None:
-    if not GROQ_API_KEY or not http_session:
+    if not GROQ_API_KEY:
+        print("[GROQ ERROR] GROQ_API_KEY is empty!")
         return None
+    if not http_session:
+        return None
+
     payload = {
         "model": model,
         "messages": [
@@ -168,25 +170,33 @@ async def groq_chat(
             {"role": "user", "content": user},
         ],
         "max_tokens": max_tokens,
-        "temperature": temp,
+        "temperature": min(temp, 1.0),
     }
-    if penalties:
-        payload["presence_penalty"] = 0.9
-        payload["frequency_penalty"] = 0.85
-
     try:
         async with http_session.post(
             "https://api.groq.com/openai/v1/chat/completions",
             json=payload,
-            headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
-            timeout=aiohttp.ClientTimeout(total=10),
+            headers={
+                "Authorization": f"Bearer {GROQ_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            timeout=aiohttp.ClientTimeout(total=12),
         ) as resp:
             if resp.status == 200:
                 data = await resp.json()
-                return data["choices"][0]["message"]["content"].strip()
-    except Exception:
+                text = data["choices"][0]["message"]["content"].strip()
+                # Reject Llama safety refusals so they never get sent in chat
+                if text.lower().startswith(("i cannot", "i can't", "sorry, i", "as an ai")):
+                    print(f"[GROQ REFUSAL on {model}]: {text}")
+                    return None
+                return text
+            else:
+                err = await resp.text()
+                print(f"[GROQ HTTP {resp.status} on {model}]: {err[:250]}")
+                return None
+    except Exception as e:
+        print(f"[GROQ EXCEPTION on {model}]: {e}")
         return None
-    return None
 
 
 async def groq_vision_unsafe(image_url: str, caption: str = "") -> bool:
@@ -445,18 +455,15 @@ class DeluxeBot(commands.Bot):
             async with message.channel.typing():
                 # Primary: 70B for raw human variety; Fallback: 8B
                 roast = await groq_chat(
-                    ROAST_MODEL, HINGLISH_PACK_SYSTEM, user_prompt, max_tokens=max_tok, temp=1.05, penalties=True
+                    ROAST_MODEL, HINGLISH_PACK_SYSTEM, user_prompt, max_tokens=max_tok, temp=0.95
                 )
                 if not roast:
                     roast = await groq_chat(
-                        GUARD_MODEL, HINGLISH_PACK_SYSTEM, user_prompt, max_tokens=max_tok, temp=1.0, penalties=True
+                        GUARD_MODEL, HINGLISH_PACK_SYSTEM, user_prompt, max_tokens=max_tok, temp=0.95
                     )
                 if not roast:
-                    roast = random.choice([
-                        "abe ch*p kar tera dimaag 2g pe atak gaya hai kya",
-                        "bhai tu rehne de teri shakal dekh ke chat mar gayi",
-                        "itna rona band kar apni @uk@@t dekh pehle l0du",
-                    ])
+                    print("[AISLIDE] Both Groq models failed — check Render logs above.")
+                    return
 
                 roast = re.sub(r"^#{1,3}\s+", "", roast).strip()
                 # Mandatory heavy symboling on every single roast
@@ -503,6 +510,14 @@ class DeluxeBot(commands.Bot):
             asyncio.create_task(self._process_aislide_reply(message, slide))
 
     def _register_commands(self):
+        @self.command()
+        async def testai(ctx):
+            """^testai — verifies Groq API connection live"""
+            res = await groq_chat(ROAST_MODEL, "Reply in 5 words in Hinglish.", "say hi", max_tokens=25, temp=0.8)
+            if res:
+                await self.flash_confirm(ctx.message, "GROQ LIVE", f"70B replied: `{res}`", delay=4.0)
+            else:
+                await self.flash_confirm(ctx.message, "GROQ FAILED", "Check Render logs for exact HTTP error.", delay=4.0)
         @self.command()
         async def aislide(ctx):
             """^aislide @u1 @u2 (attach optional PNG/MP4)"""
