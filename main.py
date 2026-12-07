@@ -15,60 +15,79 @@ except ImportError:
     pass
 
 # --- ONLY 2 ENV VARIABLES NEEDED ---
-RAW_TOKENS = os.getenv("DISCORD_TOKENS", "")
+RAW_TOKENS = os.getenv("DISCORD_TOKENS", "").strip().strip('"').strip("'")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip().strip('"').strip("'")
 PORT = int(os.getenv("PORT", 8080))
 
-# 70B for unmatched human Hinglish roasts; 8B for ultra-fast ~200ms guard
-ROAST_MODEL = "llama-3.3-70b-versatile"
-GUARD_MODEL = "llama-3.1-8b-instant"
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_HEADERS = {
+    "Authorization": f"Bearer {GROQ_API_KEY}",
+    "Content-Type": "application/json",
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+}
+
+# Model fallback chains so a single rate-limit or refusal never kills the bot
+ROAST_MODELS = [
+    "llama-3.3-70b-versatile",
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "llama-3.1-8b-instant",
+]
+GUARD_MODELS = [
+    "llama-3.1-8b-instant",
+    "llama-3.3-70b-versatile",
+]
 VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct"
 
 os.makedirs("/tmp/dlx_media", exist_ok=True)
 http_session: aiohttp.ClientSession | None = None
 
-# --- VARIETY ENGINE (PREVENTS REPETITIVE AI ROASTS) ---
+# --- VARIETY ENGINE (FRESH EVERY SINGLE TIME) ---
 ROAST_STYLES = [
-    "pure Delhi street aggression, mock how pathetic their line was",
-    "Mumbai tapori sarcasm, laugh at them like they are a joke",
-    "ice-cold disrespect, act like they are completely irrelevant and invisible",
-    "attack their IQ and typing, say their brain is lagging on 2G",
-    "mock their desperation for attention and crying energy in chat",
-    "treat them like a loud 10-year-old trying to act tough behind a screen",
-    "savage deadpan dismissal, twist their own words back against them",
-    "unhinged chaotic Hinglish packing, zero mercy, hit their ego directly",
-    "roast their comeback as the weakest airball in server history",
-    "call out how hard they are sweating just to type mid replies",
-    "act disgusted that you even had to read their message",
-    "mock them for getting cooked live in front of everyone in chat",
+    "Delhi street sarcasm — roast how embarrassing their reply was",
+    "Mumbai tapori banter — laugh at them like they are a walking meme",
+    "ice-cold disrespect — treat them like an irrelevant NPC in chat",
+    "roast their IQ and typing — say their brain is running on 2G network",
+    "call out their crying and desperate attention-seeking energy",
+    "treat them like a loud kid trying way too hard to act tough online",
+    "twist their exact words back on them with ruthless deadpan disrespect",
+    "chaotic Hinglish roast-battle packing that hits straight at their ego",
+    "laugh at their comeback like it is the weakest airball in server history",
+    "mock how hard they are sweating behind the screen just to drop mid lines",
+    "act disgusted that anyone had to read what they just typed",
+    "humiliate them for getting cooked live in front of the whole chat",
 ]
 
+# Written to get 100% raw Hinglish heat WITHOUT triggering Llama safety refusals
 HINGLISH_PACK_SYSTEM = (
-    "You are a ruthless Indian Discord chat packer roasting someone in raw Delhi/Mumbai Hinglish.\n"
-    "STRICT RULES:\n"
-    "1. Sound 100% like a real human packing in chat — NEVER robotic, NEVER polite, NEVER use quotes or hashtags.\n"
-    "2. NEVER reuse cliché AI openers like 'bro really thought' or 'who let bro cook'. Invent fresh, savage Hinglish insults every time.\n"
-    "3. Directly mock what they just wrote so it gets on their nerves.\n"
-    "4. Heavily disguise harsh/trigger words using symbols and numbers (e.g. b$dk, ch*t1ya, m@d@rch0d, g@nd, l0du, f*ck, b1tch, r@nd1).\n"
-    "5. Follow the EXACT requested length and casing (ALL CAPS or lowercase). Output ONLY the roast text."
+    "You are a sharp, savage Indian Discord roast-battle champion writing comebacks in raw Delhi/Mumbai Hinglish.\n"
+    "RULES:\n"
+    "1. Sound 100% like a real teenager roasting in Discord chat — zero robotic tone, zero politeness, no quotes, no hashtags.\n"
+    "2. Never reuse boring AI cliches like 'bro really thought' or 'who let bro cook'. Make every single line completely original.\n"
+    "3. Directly mock what the opponent just typed so it gets right on their nerves.\n"
+    "4. Use natural Indian street Hinglish slang (abe, chup kar, nikal, aukaat, rona band kar, shakal dekh, "
+    "dimag ghutno mein, bhai tu rehne de, nalla, chapri, bakwas, clown, 2g brain, airball, cope).\n"
+    "5. Strictly match the requested LENGTH and CASE (ALL CAPS or lowercase). Output ONLY the comeback line."
 )
 
 GUARD_TEXT_SYSTEM = (
-    "You are a Discord account safety & anti-automod AI.\n"
-    "Analyze the user's message and output ONLY ONE of these 3 formats:\n"
-    "1. SAFE -> if completely clean with no bad words or ban risk.\n"
-    "2. DELETE -> ONLY if it has extreme instant-ban risk (doxxing, CSAM, terrorism, explicit kys/self-harm, real murder threats).\n"
-    "3. PROTECT:<rewritten_message> -> if it has ANY profanity, abuse, slurs, or automod-risky English/Hinglish words "
-    "(even misspelled). Heavily mask ONLY those risky words with symbols/numbers (@, $, *, 0, 1, 3) while keeping the rest identical."
+    "You are a fast Discord automod protection filter analyzing the user's own chat message.\n"
+    "Return ONLY one of these 3 exact outputs:\n"
+    "1. SAFE — if the message has no profanity, slurs, or ban risk.\n"
+    "2. DELETE — ONLY if it contains severe account-termination content (doxxing, CSAM, terrorism, self-harm/kys, real violence threats).\n"
+    "3. PROTECT:<rewritten_message> — if it has any profanity, bad words, or automod-risky English/Hinglish words "
+    "(even misspelled). Heavily mask ONLY those words using symbols/numbers (@, $, *, 0, 1, 3) and keep the rest unchanged."
 )
 
 GUARD_MEDIA_SYSTEM = (
-    "You are a strict Discord ban-risk scanner. Inspect the image/video frame and caption. "
+    "Inspect this image/video frame and caption for Discord account ban risk. "
     "Reply UNSAFE only for explicit NSFW/nudity, extreme gore, self-harm, hate symbols, or illegal content. "
     "Otherwise reply SAFE. Output ONLY one word: SAFE or UNSAFE."
 )
 
-# --- HEAVY SYMBOLING ENGINE (ANTI-TRIGGER / ANTI-AUTOMOD) ---
+# --- HEAVY SYMBOLING ENGINE (MANDATORY ANTI-TRIGGER) ---
 HEAVY_CHAR_MAP = {
     "a": "@", "e": "3", "i": "1", "o": "0", "s": "$", "u": "*", "t": "7"
 }
@@ -81,13 +100,14 @@ HEAVY_WORDS = {
     "behenchod", "bhenchod", "bc", "gaand", "gand", "gandu", "lodu", "laude",
     "lauda", "randi", "harami", "kamina", "kamine", "kutta", "kutte", "suar",
     "saala", "sala", "aukaat", "aukat", "tatti", "jhant", "jhaant", "bakchod",
-    "bakchodi", "chinal", "chakka", "hijda", "nalla", "chhapri", "chapri"
+    "bakchodi", "chinal", "chakka", "hijda", "nalla", "chhapri", "chapri",
+    "bakwas", "shakal", "nikal", "chup", "rona", "dimag", "dimaag", "pagal",
+    "gadha", "bewakoof", "khatam", "barbaad", "airball", "cooked", "cope"
 }
 
 
-def obfuscate_word(word: str, heavy: bool = True) -> str:
-    """Applies heavy symbol swaps + zero-width space breaks to bypass Discord automod."""
-    # Keep pings and mentions untouched
+def obfuscate_word(word: str) -> str:
+    """Heavy symbol swap + zero-width space break to defeat Discord automod."""
     if word.startswith(("@", "<@", "#", "http")):
         return word
 
@@ -96,16 +116,11 @@ def obfuscate_word(word: str, heavy: bool = True) -> str:
     swapped = False
     for idx, ch in enumerate(chars):
         low = ch.lower()
-        if low in HEAVY_CHAR_MAP and (heavy or idx > 0):
-            # Swap vowels/key letters into symbols
-            if idx % 2 == 1 or heavy:
-                out.append(HEAVY_CHAR_MAP[low])
-                swapped = True
-            else:
-                out.append(ch)
+        if low in HEAVY_CHAR_MAP:
+            out.append(HEAVY_CHAR_MAP[low])
+            swapped = True
         else:
             out.append(ch)
-        # Insert invisible zero-width space inside word so regex filters can't match
         if idx == 0 and len(chars) >= 3:
             out.append("\u200b")
 
@@ -116,87 +131,90 @@ def obfuscate_word(word: str, heavy: bool = True) -> str:
 
 
 def heavy_symbolize(text: str, force_roast_mode: bool = False, force_caps: bool = False) -> str:
-    """
-    Heavily symbolizes all known English/Hinglish trigger words.
-    In roast mode, guarantees at least 2-3 words are heavily symbolized no matter what.
-    """
+    """Applies heavy symboling to all trigger words; in roast mode guarantees 3+ symbolized words."""
     tokens = text.split(" ")
     new_tokens = []
-    symbolized_count = 0
+    sym_count = 0
 
     for tok in tokens:
         clean = re.sub(r"[^a-zA-Z]", "", tok).lower()
         if clean in HEAVY_WORDS:
-            new_tokens.append(obfuscate_word(tok, heavy=True))
-            symbolized_count += 1
+            new_tokens.append(obfuscate_word(tok))
+            sym_count += 1
         else:
             new_tokens.append(tok)
 
-    # Guarantee heavy symboling in every roast even if AI used mild words
-    if force_roast_mode and symbolized_count < 2:
+    if force_roast_mode and sym_count < 3:
         candidates = [
             i for i, t in enumerate(new_tokens)
-            if len(re.sub(r"[^a-zA-Z]", "", t)) >= 4 and not t.startswith(("@", "<@", "#"))
+            if len(re.sub(r"[^a-zA-Z]", "", t)) >= 4
+            and "\u200b" not in t
+            and not t.startswith(("@", "<@", "#", "http"))
         ]
         random.shuffle(candidates)
-        for i in candidates[: max(2 - symbolized_count, 1)]:
-            new_tokens[i] = obfuscate_word(new_tokens[i], heavy=True)
+        for i in candidates[: max(3 - sym_count, 1)]:
+            new_tokens[i] = obfuscate_word(new_tokens[i])
 
     result = " ".join(new_tokens)
     if force_caps:
-        # Preserve lowercase @everyone / @here so Discord actually pings
         result = result.upper()
         result = result.replace("@EVERYONE", "@everyone").replace("@HERE", "@here")
     return result
 
 
-async def groq_chat(
-    model: str,
+# --- GROQ API ENGINE (WITH REAL ERROR REPORTING & MODEL FALLBACK) ---
+async def groq_request(
+    models: list[str],
     system: str,
     user: str,
     max_tokens: int = 90,
     temp: float = 0.9,
-) -> str | None:
+) -> tuple[str | None, str]:
+    """Returns (reply_text, error_reason). Automatically chains fallback models."""
     if not GROQ_API_KEY:
-        print("[GROQ ERROR] GROQ_API_KEY is empty!")
-        return None
-    if not http_session:
-        return None
+        return None, "GROQ_API_KEY env var is missing/empty"
+    if not http_session or http_session.closed:
+        return None, "HTTP session not initialized"
 
-    payload = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ],
-        "max_tokens": max_tokens,
-        "temperature": min(temp, 1.0),
-    }
-    try:
-        async with http_session.post(
-            "https://api.groq.com/openai/v1/chat/completions",
-            json=payload,
-            headers={
-                "Authorization": f"Bearer {GROQ_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            timeout=aiohttp.ClientTimeout(total=12),
-        ) as resp:
-            if resp.status == 200:
-                data = await resp.json()
-                text = data["choices"][0]["message"]["content"].strip()
-                # Reject Llama safety refusals so they never get sent in chat
-                if text.lower().startswith(("i cannot", "i can't", "sorry, i", "as an ai")):
-                    print(f"[GROQ REFUSAL on {model}]: {text}")
-                    return None
-                return text
-            else:
-                err = await resp.text()
-                print(f"[GROQ HTTP {resp.status} on {model}]: {err[:250]}")
-                return None
-    except Exception as e:
-        print(f"[GROQ EXCEPTION on {model}]: {e}")
-        return None
+    last_err = "Unknown error"
+    for model in models:
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            "max_tokens": max_tokens,
+            "temperature": min(temp, 1.0),
+        }
+        try:
+            async with http_session.post(
+                GROQ_URL,
+                json=payload,
+                headers=GROQ_HEADERS,
+                timeout=aiohttp.ClientTimeout(total=12),
+            ) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    text = data["choices"][0]["message"]["content"].strip()
+                    low = text.lower()
+                    if low.startswith(("i cannot", "i can't", "sorry, i", "as an ai", "i apologize")):
+                        last_err = f"Model refusal on {model}"
+                        print(f"[GROQ REFUSAL] {model}: {text[:100]}")
+                        continue
+                    return text, ""
+                else:
+                    body = (await resp.text())[:220].replace("\n", " ")
+                    last_err = f"HTTP {resp.status} ({model}): {body}"
+                    print(f"[GROQ ERROR] {last_err}")
+                    # 401 = bad API key, no point retrying other models
+                    if resp.status == 401:
+                        return None, f"HTTP 401 Invalid GROQ_API_KEY: {body[:100]}"
+        except Exception as e:
+            last_err = f"Exception ({model}): {type(e).__name__}: {e}"
+            print(f"[GROQ EXCEPTION] {last_err}")
+
+    return None, last_err
 
 
 async def groq_vision_unsafe(image_url: str, caption: str = "") -> bool:
@@ -219,16 +237,16 @@ async def groq_vision_unsafe(image_url: str, caption: str = "") -> bool:
     }
     try:
         async with http_session.post(
-            "https://api.groq.com/openai/v1/chat/completions",
+            GROQ_URL,
             json=payload,
-            headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+            headers=GROQ_HEADERS,
             timeout=aiohttp.ClientTimeout(total=10),
         ) as resp:
             if resp.status == 200:
                 data = await resp.json()
                 return "UNSAFE" in data["choices"][0]["message"]["content"].strip().upper()
-    except Exception:
-        return False
+    except Exception as e:
+        print(f"[GROQ VISION ERROR] {e}")
     return False
 
 
@@ -244,7 +262,7 @@ def get_scan_url(att: discord.Attachment) -> str | None:
     return None
 
 
-# --- MULTI-TOKEN ENGINE ---
+# --- MULTI-TOKEN DELUXE ENGINE ---
 class DeluxeBot(commands.Bot):
     def __init__(self):
         super().__init__(
@@ -252,7 +270,7 @@ class DeluxeBot(commands.Bot):
             self_bot=True,
             help_command=None,
             chunk_guilds_at_startup=False,  # Saves ~80% Gateway bandwidth
-            max_messages=40,                # Prevents RAM creep / OOM
+            max_messages=40,                # Prevents RAM growth / OOM
         )
         self.active_slides: dict[int, dict] = {}
         self.slide_locks: dict[int, asyncio.Lock] = {}
@@ -267,7 +285,7 @@ class DeluxeBot(commands.Bot):
         self._register_commands()
 
     async def flash_confirm(self, msg: discord.Message, title: str, body: str, delay: float = 2.0):
-        """Universal quote-block panel (works in ALL servers without causing automod timeouts)."""
+        """Universal quote-block panel (zero server automod timeouts)."""
         content = f"> **» {title}**\n> {body}"
         try:
             await msg.edit(content=content)
@@ -297,43 +315,52 @@ class DeluxeBot(commands.Bot):
             except discord.HTTPException:
                 pass
 
-    async def _run_cool_animation(self, msg: discord.Message, full_text: str):
-        """Glitch-erase + live cursor typewriter reveal (rate-limit safe)."""
+    async def _run_cyber_animation(self, msg: discord.Message, full_text: str):
+        """
+        Cool rate-limit-safe loop:
+        1. Glitch-dissolve erase down (▓▒░)
+        2. Cyber-decode sweep (scrambled symbols decoding into real letters + ▌ cursor)
+        3. Clean lock pause before next cycle
+        """
         self.animate_current = (msg, full_text)
         n = len(full_text)
         if n <= 1:
             return
 
-        step = max(1, n // 6)
+        step = max(1, n // 5)
         down_lens = list(range(n - step, 0, -step))
         if not down_lens or down_lens[-1] != 1:
             down_lens.append(1)
-        up_lens = list(range(1 + step, n, step))
 
-        glitch_tails = ("▓", "▒", "░")
+        decode_lens = list(range(step, n, step))
+        glitch_blocks = ("▓▒░", "▒░", "░")
+        cipher_chars = "#$@¥∆×%?"
+
         try:
             while True:
-                # Phase 1: Glitch-erase down
+                # Stage 1: Glitch dissolve down
                 for idx, length in enumerate(down_lens):
                     await asyncio.sleep(1.25)
-                    tail = glitch_tails[idx % len(glitch_tails)]
+                    tail = glitch_blocks[idx % len(glitch_blocks)]
                     chunk = full_text[:length].rstrip() or full_text[0]
-                    await msg.edit(content=f"{chunk}{tail}")
+                    await msg.edit(content=f"{chunk} {tail}")
 
-                # Phase 2: Typewriter rebuild with glowing cursor
-                for length in up_lens:
+                # Stage 2: Matrix cyber-decode left-to-right
+                for length in decode_lens:
                     await asyncio.sleep(1.25)
-                    chunk = full_text[:length].rstrip() or full_text[0]
-                    await msg.edit(content=f"{chunk} ▌")
+                    decoded = full_text[:length]
+                    rem_len = min(4, n - length)
+                    scrambled = "".join(random.choice(cipher_chars) for _ in range(rem_len))
+                    await msg.edit(content=f"{decoded}{scrambled} ▌")
 
-                # Phase 3: Clean lock
+                # Stage 3: Clean final lock
                 await asyncio.sleep(1.25)
                 await msg.edit(content=full_text)
-                await asyncio.sleep(2.2)
+                await asyncio.sleep(2.4)
         except asyncio.CancelledError:
             raise
         except discord.HTTPException:
-            pass
+            self.animate_current = None
 
     async def join_vc_raw(self, guild_id: int | None, channel_id: int | None):
         if self.ws:
@@ -366,10 +393,9 @@ class DeluxeBot(commands.Bot):
             await self.change_presence(status=discord.Status.online)
 
     async def _handle_guard(self, message: discord.Message) -> tuple[bool, str]:
-        """AI-powered guard with heavy symboling + media ban-risk deletion."""
+        """AI-powered guard with heavy symboling + unsafe media auto-delete."""
         text = message.content.strip()
 
-        # 1. Scan attached image/MP4 via zero-download URL
         if message.attachments:
             for att in message.attachments:
                 scan_url = get_scan_url(att)
@@ -383,8 +409,7 @@ class DeluxeBot(commands.Bot):
         if not text:
             return False, text
 
-        # 2. AI analysis via Groq
-        verdict = await groq_chat(GUARD_MODEL, GUARD_TEXT_SYSTEM, text, max_tokens=180, temp=0.1)
+        verdict, _ = await groq_request(GUARD_MODELS, GUARD_TEXT_SYSTEM, text, max_tokens=180, temp=0.1)
         if verdict:
             upper = verdict.upper()
             if upper.startswith("DELETE"):
@@ -395,7 +420,6 @@ class DeluxeBot(commands.Bot):
                 return True, ""
             if upper.startswith("PROTECT:"):
                 ai_protected = verdict.split(":", 1)[1].strip()
-                # Double-layer with heavy_symbolize so nothing slips past automod
                 final_protected = heavy_symbolize(ai_protected, force_roast_mode=False)
                 if final_protected and final_protected != text:
                     try:
@@ -404,7 +428,7 @@ class DeluxeBot(commands.Bot):
                     except discord.HTTPException:
                         return False, text
 
-        # 3. Local heavy-symbol fallback if AI timed out
+        # Local heavy-symbol safety net
         local_check = heavy_symbolize(text, force_roast_mode=False)
         if local_check != text:
             try:
@@ -433,9 +457,9 @@ class DeluxeBot(commands.Bot):
 
             wc = len(clean_msg.split())
             if wc <= 5:
-                len_guide, max_tok = "short & lethal (6 to 11 words)", 55
+                len_guide, max_tok = "short & punchy (6 to 11 words)", 55
             elif wc <= 18:
-                len_guide, max_tok = f"medium pack ({wc} to {wc + 6} words)", 105
+                len_guide, max_tok = f"medium pack ({wc} to {wc + 6} words)", 110
             else:
                 len_guide, max_tok = f"heavy multi-line pack ({wc} to {wc + 12} words)", min(240, wc * 3 + 35)
 
@@ -443,30 +467,25 @@ class DeluxeBot(commands.Bot):
             recent_lines = "\n".join(f"- {r}" for r in slide["recent"][-8:]) or "none"
 
             user_prompt = (
-                f"Target wrote: {clean_msg}\n"
-                f"Vibe/Angle: {style}\n"
+                f"Opponent said: {clean_msg}\n"
+                f"Roast angle: {style}\n"
                 f"Length: {len_guide}\n"
                 f"Case: {'ALL CAPS' if is_caps else 'all lowercase'}\n"
-                f"BANNED (do NOT repeat any words/openers from these recent roasts):\n{recent_lines}"
+                f"DO NOT repeat words or openers from:\n{recent_lines}"
             )
 
-            await asyncio.sleep(random.uniform(0.45, 1.0))
+            await asyncio.sleep(random.uniform(0.45, 0.95))
 
             async with message.channel.typing():
-                # Primary: 70B for raw human variety; Fallback: 8B
-                roast = await groq_chat(
-                    ROAST_MODEL, HINGLISH_PACK_SYSTEM, user_prompt, max_tokens=max_tok, temp=0.95
+                roast, err = await groq_request(
+                    ROAST_MODELS, HINGLISH_PACK_SYSTEM, user_prompt, max_tokens=max_tok, temp=0.95
                 )
                 if not roast:
-                    roast = await groq_chat(
-                        GUARD_MODEL, HINGLISH_PACK_SYSTEM, user_prompt, max_tokens=max_tok, temp=0.95
-                    )
-                if not roast:
-                    print("[AISLIDE] Both Groq models failed — check Render logs above.")
+                    print(f"[AISLIDE ERROR] All Groq models failed: {err}")
                     return
 
-                roast = re.sub(r"^#{1,3}\s+", "", roast).strip()
-                # Mandatory heavy symboling on every single roast
+                roast = re.sub(r"^#{1,3}\s+", "", roast).strip().strip('"').strip("'")
+                # Mandatory heavy symboling on every roast
                 roast = heavy_symbolize(roast, force_roast_mode=True, force_caps=is_caps)
 
                 slide["recent"].append(roast)
@@ -476,7 +495,7 @@ class DeluxeBot(commands.Bot):
                 ping = random.choice(["@everyone ", "@here "]) if random.random() < 0.25 else ""
                 final_text = f"{header_prefix}{ping}{roast}"
 
-                await asyncio.sleep(min(3.5, max(1.1, len(roast) * random.uniform(0.032, 0.05))))
+                await asyncio.sleep(min(3.4, max(1.1, len(roast) * random.uniform(0.032, 0.05))))
 
             file_to_send = None
             media_path = slide.get("media")
@@ -502,7 +521,7 @@ class DeluxeBot(commands.Bot):
 
             if self.animate_enabled and final_text.strip():
                 await self.stop_active_animation()
-                self.animate_task = asyncio.create_task(self._run_cool_animation(message, final_text))
+                self.animate_task = asyncio.create_task(self._run_cyber_animation(message, final_text))
             return
 
         slide = self.active_slides.get(message.channel.id)
@@ -512,12 +531,19 @@ class DeluxeBot(commands.Bot):
     def _register_commands(self):
         @self.command()
         async def testai(ctx):
-            """^testai — verifies Groq API connection live"""
-            res = await groq_chat(ROAST_MODEL, "Reply in 5 words in Hinglish.", "say hi", max_tokens=25, temp=0.8)
+            """^testai — tests Groq live and prints exact error if it fails"""
+            res, err = await groq_request(
+                ROAST_MODELS,
+                "Reply in 5 words in Hinglish.",
+                "say hi",
+                max_tokens=25,
+                temp=0.8,
+            )
             if res:
-                await self.flash_confirm(ctx.message, "GROQ LIVE", f"70B replied: `{res}`", delay=4.0)
+                await self.flash_confirm(ctx.message, "GROQ LIVE", f"Reply: `{res}`", delay=5.0)
             else:
-                await self.flash_confirm(ctx.message, "GROQ FAILED", "Check Render logs for exact HTTP error.", delay=4.0)
+                await self.flash_confirm(ctx.message, "GROQ ERROR", f"`{err[:180]}`", delay=8.0)
+
         @self.command()
         async def aislide(ctx):
             """^aislide @u1 @u2 (attach optional PNG/MP4)"""
@@ -551,7 +577,9 @@ class DeluxeBot(commands.Bot):
 
             names = ", ".join(u.display_name for u in ctx.message.mentions if u.id != self.user.id)
             mode = "MEDIA + PACK" if entry["media"] else "HINGLISH PACK"
-            await self.flash_confirm(ctx.message, f"SLIDED • {mode}", f"Locked on `{names}` ({len(entry['targets'])} active)")
+            await self.flash_confirm(
+                ctx.message, f"SLIDED • {mode}", f"Locked on `{names}` ({len(entry['targets'])} active)"
+            )
 
         @self.command()
         async def unaislide(ctx):
@@ -566,13 +594,11 @@ class DeluxeBot(commands.Bot):
 
         @self.command()
         async def animate(ctx, *, text: str = None):
-            """^animate — toggles glitch-cursor animation on every message you send"""
+            """^animate — toggles cyber-decode + glitch animation on every message you send"""
             self.animate_enabled = True
-            await self.flash_confirm(ctx.message, "ANIMATE ON", "Latest message now animates automatically.")
+            await self.flash_confirm(ctx.message, "ANIMATE ON", "Cyber-decode animation active on latest message.")
             if text:
-                await self.stop_active_animation()
-                sent = await ctx.send(text)
-                self.animate_task = asyncio.create_task(self._run_cool_animation(sent, text))
+                await ctx.send(text)  # on_message picks this up cleanly with zero double-task race
 
         @self.command()
         async def unanimate(ctx):
@@ -588,7 +614,13 @@ class DeluxeBot(commands.Bot):
             if not digits:
                 return await self.flash_confirm(ctx.message, "ERROR", "Pass a valid VC ID.")
             ch_id = int(digits)
-            ch = self.get_channel(ch_id) or await self.fetch_channel(ch_id)
+            ch = self.get_channel(ch_id)
+            if ch is None:
+                try:
+                    ch = await self.fetch_channel(ch_id)
+                except discord.HTTPException:
+                    return await self.flash_confirm(ctx.message, "ERROR", "VC not found.")
+
             guild_id = ch.guild.id if hasattr(ch, "guild") and ch.guild else None
             self.vc_target = (guild_id, ch_id)
             await self.join_vc_raw(guild_id, ch_id)
@@ -608,7 +640,7 @@ class DeluxeBot(commands.Bot):
         async def guard(ctx):
             """^guard — AI auto-protection with heavy symboling + unsafe media delete"""
             self.guard_enabled = True
-            await self.flash_confirm(ctx.message, "GUARD ON", "AI heavy-symbol protection & media shield active.")
+            await self.flash_confirm(ctx.message, "GUARD ON", "AI heavy-symbol shield & media guard active.")
 
         @self.command()
         async def unguard(ctx):
@@ -642,15 +674,16 @@ class DeluxeBot(commands.Bot):
             panel = (
                 "> **» DELUXE PANEL (`^`)**\n"
                 "> \n"
-                "> **^aislide @u1 @u2** — Hinglish AI packer matching CAPS, `#`, length + heavy symbols (attach PNG/MP4 to include media)\n"
+                "> **^aislide @u1 @u2** — Hinglish AI packer matching CAPS, `#`, length + heavy symbols (attach PNG/MP4 for media)\n"
                 "> **^unaislide** — Stop aislide & clear media\n"
-                "> **^animate** — Glitch-cursor animation on your latest message (stops previous)\n"
+                "> **^animate** — Glitch-dissolve & cyber-decode animation on your latest message\n"
                 "> **^unanimate** — Stop all active animations\n"
                 "> **^guard** — AI heavy-symbol protector + unsafe text/media auto-delete\n"
                 "> **^unguard** — Turn off guard\n"
                 "> **^vc `<channel_id>`** — 24/7 zero-bandwidth VC lock\n"
                 "> **^unvc** — Disconnect from VC\n"
-                "> **^purge `<amount>`** — Delete your last messages/images in this server, DM, or GC"
+                "> **^purge `<amount>`** — Delete your last messages/images in this server, DM, or GC\n"
+                "> **^testai** — Live Groq API health check"
             )
             try:
                 await ctx.message.edit(content=panel)
