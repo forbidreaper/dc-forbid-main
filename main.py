@@ -595,6 +595,7 @@ class DeluxeBot(commands.Bot):
         self.active_slides: dict[int, dict] = {}
         self.slide_locks: dict[int, asyncio.Lock] = {}
         self.slide_pending: dict[int, int] = {}
+        self.slide_typing: dict[tuple[int, int], list[float]] = {}
         self.active_reacts: dict[int, dict[int, list[str]]] = {}
         self.vc_target: tuple[int | None, int] | None = None
         self._vc_loaded: bool = False
@@ -792,6 +793,21 @@ class DeluxeBot(commands.Bot):
             await asyncio.sleep(2.5)
             if self.vc_target == (guild_id, target_ch_id):
                 await self.join_vc_raw(guild_id, target_ch_id)
+
+    async def on_typing(self, channel, user, when):
+        """Records exact start time when a locked ^aislide target begins typing."""
+        slide = self.active_slides.get(channel.id)
+        if not slide or user.id not in slide["targets"]:
+            return
+
+        key = (channel.id, user.id)
+        now = time.monotonic()
+        rec = self.slide_typing.get(key)
+        # Discord refreshes typing every ~10s; >12s gap means they stopped and started a fresh message
+        if rec is None or (now - rec[1]) > 12.0:
+            self.slide_typing[key] = [now, now]
+        else:
+            rec[1] = now
 
     async def on_message_delete(self, message: discord.Message):
         if not message.author or message.author.id == self.user.id:
@@ -1015,7 +1031,7 @@ class DeluxeBot(commands.Bot):
             f"Locked on `{names}` ({len(entry['targets'])} active) | `{ping_tag}`",
         )
 
-    async def _process_aislide_reply(self, message: discord.Message, slide: dict):
+    async def _process_aislide_reply(self, message: discord.Message, slide: dict, opp_delay: float = 2.0):
         ch_id = message.channel.id
         if self.slide_pending.get(ch_id, 0) >= 12:
             return
@@ -1056,7 +1072,9 @@ class DeluxeBot(commands.Bot):
                     f"DO NOT repeat words or openers from:\n{recent_lines}"
                 )
 
-                await asyncio.sleep(random.uniform(0.4, 0.9))
+                start_t = time.monotonic()
+                # Short human reading pause (~15% of their time, capped at 1.2s) before typing starts
+                await asyncio.sleep(min(1.2, max(0.35, opp_delay * 0.15)))
 
                 async with message.channel.typing():
                     roast, _, err = await groq_request(
@@ -1079,7 +1097,10 @@ class DeluxeBot(commands.Bot):
 
                     final_text = f"{header_prefix}{ping}{styled_roast}"
 
-                    await asyncio.sleep(min(3.2, max(1.0, len(raw_roast) * random.uniform(0.03, 0.048))))
+                    # Sleep only the exact time left so total turnaround matches opponent's time
+                    remaining = opp_delay - (time.monotonic() - start_t)
+                    if remaining > 0:
+                        await asyncio.sleep(remaining)
 
                 file_to_send = None
                 media_path = slide.get("media")
@@ -1087,6 +1108,7 @@ class DeluxeBot(commands.Bot):
                     file_to_send = discord.File(media_path)
 
                 await self.safe_internal_reply(message, final_text, file=file_to_send)
+                slide["last_bot_reply"] = time.monotonic()
         finally:
             self.slide_pending[ch_id] = max(0, self.slide_pending.get(ch_id, 1) - 1)
 
@@ -1130,10 +1152,24 @@ class DeluxeBot(commands.Bot):
 
             asyncio.create_task(_react_multi(message, emojis))
 
-        # 3. ^aislide / ^aislideping (takes priority over AI agent if user is locked)
+        # 3. ^aislide / ^aislideping (measures opponent's exact typing/reply time immediately)
         slide = self.active_slides.get(message.channel.id)
         if slide and message.author.id in slide["targets"]:
-            asyncio.create_task(self._process_aislide_reply(message, slide))
+            key = (message.channel.id, message.author.id)
+            now = time.monotonic()
+            rec = self.slide_typing.pop(key, None)
+
+            if rec and (now - rec[1]) <= 15.0:
+                opp_delay = now - rec[0]
+            elif slide.get("last_bot_reply") and (now - slide["last_bot_reply"]) <= 20.0:
+                # Fallback if they copy-pasted without triggering typing
+                opp_delay = now - slide["last_bot_reply"]
+            else:
+                opp_delay = max(1.4, len(message.content) * 0.05)
+
+            # Clamp between 1.2s and 15.0s so AFK gaps don't stall you
+            opp_delay = max(1.2, min(opp_delay, 15.0))
+            asyncio.create_task(self._process_aislide_reply(message, slide, opp_delay))
             return
 
         # 4. FORBID AI AGENT (^agent on)
@@ -1239,6 +1275,7 @@ class DeluxeBot(commands.Bot):
             """^unaislide — stops both ^aislide and ^aislideping and clears media"""
             removed = self.active_slides.pop(ctx.channel.id, None)
             self.slide_pending.pop(ctx.channel.id, None)
+            self.slide_typing = {k: v for k, v in self.slide_typing.items() if k[0] != ctx.channel.id}
             if removed and removed.get("media") and os.path.exists(removed["media"]):
                 try:
                     os.remove(removed["media"])
