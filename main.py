@@ -3,18 +3,14 @@ import gc
 import os
 import random
 import re
+import sys
 import time
+import traceback
 from collections import deque
 import aiohttp
 import discord
 from discord.ext import commands, tasks
 from aiohttp import web
-
-try:
-    import uvloop
-    asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
-except ImportError:
-    pass
 
 # --- ONLY 2 ENV VARIABLES NEEDED ---
 RAW_TOKENS = os.getenv("DISCORD_TOKENS", "").strip().strip('"').strip("'")
@@ -46,6 +42,13 @@ VISION_HINTS = ("qwen3.8", "vision", "vl", "muse-spark", "scout", "maverick", "p
 os.makedirs("/tmp/dlx_media", exist_ok=True)
 http_session: aiohttp.ClientSession | None = None
 sync_lock: asyncio.Lock | None = None
+
+BOT_STATUS = {
+    "ready_ids": set(),
+    "total": 0,
+    "user": "none",
+    "last_error": "connecting...",
+}
 
 
 # --- PROMPTS & VARIETY ENGINE ---
@@ -389,7 +392,7 @@ async def sync_groq_models() -> tuple[bool, str]:
                 if resp.status != 200:
                     body = (await resp.text())[:200].replace("\n", " ")
                     err = f"HTTP {resp.status} listing models: {body}"
-                    print(f"[GROQ SYNC ERROR] {err}")
+                    print(f"[GROQ SYNC ERROR] {err}", flush=True)
                     return False, err
                 data = await resp.json()
                 all_ids = [
@@ -398,7 +401,7 @@ async def sync_groq_models() -> tuple[bool, str]:
                 ]
         except Exception as e:
             err = f"{type(e).__name__}: {e}"
-            print(f"[GROQ SYNC EXCEPTION] {err}")
+            print(f"[GROQ SYNC EXCEPTION] {err}", flush=True)
             return False, err
 
         chat_models = [
@@ -435,7 +438,7 @@ async def sync_groq_models() -> tuple[bool, str]:
         vision_list = [mid for mid in chat_models if any(v in mid.lower() for v in VISION_HINTS)]
         VISION_MODEL = vision_list[0] if vision_list else ""
 
-        print(f"[GROQ SYNC OK] Primary={ROAST_MODELS} | Fast={GUARD_MODELS} | Vision={VISION_MODEL or 'None'}")
+        print(f"[GROQ SYNC OK] Primary={ROAST_MODELS} | Fast={GUARD_MODELS} | Vision={VISION_MODEL or 'None'}", flush=True)
         return True, ""
 
 
@@ -492,18 +495,18 @@ async def groq_chat_messages(
                     low = text.lower()
                     if mode == "roast" and low.startswith(("i cannot", "i can't", "sorry, i", "as an ai", "i apologize")):
                         last_err = f"Refusal on {model}"
-                        print(f"[GROQ REFUSAL] {model}: {text[:90]}")
+                        print(f"[GROQ REFUSAL] {model}: {text[:90]}", flush=True)
                         continue
                     return text, model, ""
                 else:
                     body = (await resp.text())[:220].replace("\n", " ")
                     last_err = f"HTTP {resp.status} ({model}): {body}"
-                    print(f"[GROQ ERROR] {last_err}")
+                    print(f"[GROQ ERROR] {last_err}", flush=True)
                     if resp.status == 401:
                         return None, model, "HTTP 401 Invalid GROQ_API_KEY"
         except Exception as e:
             last_err = f"{type(e).__name__} ({model}): {e}"
-            print(f"[GROQ EXCEPTION] {last_err}")
+            print(f"[GROQ EXCEPTION] {last_err}", flush=True)
 
     return None, "", last_err
 
@@ -553,7 +556,7 @@ async def groq_vision_unsafe(image_url: str, caption: str = "") -> bool:
                 raw = (data["choices"][0]["message"].get("content") or "").strip().upper()
                 return "UNSAFE" in raw
     except Exception as e:
-        print(f"[GROQ VISION ERROR] {e}")
+        print(f"[GROQ VISION ERROR] {e}", flush=True)
     return False
 
 
@@ -576,14 +579,15 @@ class DeluxeBot(commands.Bot):
             command_prefix="^",
             self_bot=True,
             help_command=None,
+            case_insensitive=True,
             chunk_guilds_at_startup=False,  # Cuts ~80% Gateway bandwidth
             max_messages=40,                # Prevents RAM creep / OOM
         )
-        # GLOBAL cross-server slide registry (accumulates until ^unaislide):
+        # GLOBAL cross-server slide registry (persists across hours/servers until ^unaislide):
         # {user_id: {"name": str, "ping_enabled": bool, "media": str | None, "recent": list[str], "last_bot_reply": float}}
         self.global_slides: dict[int, dict] = {}
-        self.slide_locks: dict[int, asyncio.Lock] = {}       # keyed by channel_id
-        self.slide_pending: dict[int, int] = {}              # keyed by channel_id
+        self.slide_locks: dict[int, asyncio.Lock] = {}
+        self.slide_pending: dict[int, int] = {}
         self.slide_typing: dict[tuple[int, int], list[float]] = {}
 
         self.active_reacts: dict[int, dict[int, list[str]]] = {}
@@ -594,7 +598,7 @@ class DeluxeBot(commands.Bot):
         self.guard_mode: str = "off"
         self.guard_font_preset: str = "sym"
 
-        # Reference-counted tracker so ^guard / ^animate never hijack ^agent or ^aislide messages
+        # Reference-counted tracker so ^guard / ^animate never hijack ^agent or ^aislide replies
         self.internal_outgoing: dict[str, int] = {}
 
         # Live Font-Morph ^animate state
@@ -660,7 +664,7 @@ class DeluxeBot(commands.Bot):
             put_route = discord.http.Route("PUT", "/users/@me/notes/{user_id}", user_id=self.user.id)
             await self.http.request(put_route, json={"note": new_note[:256]})
         except Exception as e:
-            print(f"[VC PERSIST WARN] {e}")
+            print(f"[VC PERSIST WARN] {e}", flush=True)
 
     async def load_vc_state(self) -> tuple[int | None, int] | None:
         note = getattr(self.user, "note", None) or ""
@@ -774,6 +778,10 @@ class DeluxeBot(commands.Bot):
     async def on_ready(self):
         await self.change_presence(status=discord.Status.dnd)
 
+        BOT_STATUS["ready_ids"].add(self.user.id)
+        BOT_STATUS["user"] = str(self.user)
+        BOT_STATUS["last_error"] = "none"
+
         if not self._vc_loaded:
             self._vc_loaded = True
             saved = await self.load_vc_state()
@@ -783,11 +791,11 @@ class DeluxeBot(commands.Bot):
         if self.vc_target:
             await asyncio.sleep(1.5)
             await self.join_vc_raw(*self.vc_target)
-            print(f"[+] Auto-rejoined locked VC: {self.vc_target[1]}")
+            print(f"[+] Auto-rejoined locked VC: {self.vc_target[1]}", flush=True)
 
         if not self.keep_online_loop.is_running():
             self.keep_online_loop.start()
-        print(f"[+] 24/7 DND (Red) Online: {self.user} ({self.user.id})")
+        print(f"[+] 24/7 DND (Red) Online: {self.user} ({self.user.id})", flush=True)
 
     async def on_resumed(self):
         await self.change_presence(status=discord.Status.dnd)
@@ -851,6 +859,12 @@ class DeluxeBot(commands.Bot):
                 "time": time.time(),
             },
         )
+
+    async def on_command_error(self, ctx, error):
+        if isinstance(error, commands.CommandNotFound):
+            return
+        BOT_STATUS["last_error"] = f"CMD {ctx.command}: {type(error).__name__}: {str(error)[:120]}"
+        print(f"[CMD ERROR] {ctx.command}: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
 
     @tasks.loop(minutes=5)
     async def keep_online_loop(self):
@@ -952,7 +966,7 @@ class DeluxeBot(commands.Bot):
                 async with message.channel.typing():
                     reply, _, err = await groq_chat_messages("agent", messages, max_tokens=130, temp=0.75)
                     if not reply:
-                        print(f"[AGENT ERROR] Groq failed: {err}")
+                        print(f"[AGENT ERROR] Groq failed: {err}", flush=True)
                         reply = (
                             f"Yo {message.author.display_name}, I'm FORBID AI AGENT — "
                             f"FORB1D is {self.agent_note} rn. Drop your message here and I'll pass it to him."
@@ -998,13 +1012,11 @@ class DeluxeBot(commands.Bot):
 
     # --- GLOBAL AISLIDE STARTER & WORKER ---
     async def _start_aislide(self, ctx, ping_enabled: bool):
-        # Collect @mentions, raw 17-20 digit user IDs, or replied-to user
         target_map: dict[int, str] = {}
         for u in ctx.message.mentions:
             if u.id != self.user.id:
                 target_map[u.id] = u.display_name
 
-        # Remove mention tags before scanning raw IDs so we don't duplicate
         no_mentions = re.sub(r"<@!?\d+>", "", ctx.message.content)
         for raw_id in re.findall(r"\b\d{17,20}\b", no_mentions):
             uid = int(raw_id)
@@ -1029,14 +1041,12 @@ class DeluxeBot(commands.Bot):
                 ctx.message, "USAGE", f"`{cmd_name} @user1 @user2` or User ID (attach optional PNG/MP4)"
             )
 
-        # Save attached media ONCE (never re-uploaded for confirmation)
         media_path = None
         if att and att.size <= 8 * 1024 * 1024:
             ext = os.path.splitext(att.filename)[1] or ".png"
             media_path = f"/tmp/dlx_media/{self.user.id}_{int(time.time() * 1000)}{ext}"
             await att.save(media_path)
 
-        # Accumulate globally without forgetting any previously locked users
         old_replaced_media: set[str] = set()
         for uid, uname in target_map.items():
             existing = self.global_slides.get(uid)
@@ -1064,7 +1074,6 @@ class DeluxeBot(commands.Bot):
         mode = "GLOBAL MEDIA + PACK" if media_path else "GLOBAL PACK"
         ping_tag = "PING ON (@everyone/@here)" if ping_enabled else "NO PING"
 
-        # Single text-only confirmation message (strips uploaded media from confirm)
         await self.flash_confirm(
             ctx.message,
             f"SLIDED • {mode}",
@@ -1124,7 +1133,7 @@ class DeluxeBot(commands.Bot):
                             "roast", HINGLISH_PACK_SYSTEM, user_prompt, max_tokens=max_tok, temp=0.95
                         )
                         if not roast:
-                            print(f"[AISLIDE ERROR] Groq failed: {err}")
+                            print(f"[AISLIDE ERROR] Groq failed: {err}", flush=True)
                             return
 
                         raw_roast = re.sub(r"^#{1,3}\s+", "", roast).strip().strip('"').strip("'")
@@ -1145,10 +1154,8 @@ class DeluxeBot(commands.Bot):
                         if remaining > 0:
                             await asyncio.sleep(remaining)
                 except discord.HTTPException:
-                    # Silently skip channels where account is muted/locked/no-access (fixes 403 50001)
                     return
 
-                # Verify target wasn't removed by ^unaislide while typing
                 if target_id not in self.global_slides:
                     return
 
@@ -1157,7 +1164,6 @@ class DeluxeBot(commands.Bot):
                 if media_path and os.path.exists(media_path):
                     file_to_send = discord.File(media_path)
 
-                # Sends roast + media together in ONE single reply message
                 await self.safe_internal_reply(message, final_text, file=file_to_send)
                 slide["last_bot_reply"] = time.monotonic()
         finally:
@@ -1222,8 +1228,6 @@ class DeluxeBot(commands.Bot):
             return
 
         # 4. FORBID AI AGENT (^agent on)
-        #    - DM: replies to EVERY message automatically
-        #    - Server / GC: replies ONLY on mention, @forbidking/@username, or swipe-reply
         if self.agent_enabled and not message.author.bot:
             if isinstance(message.channel, discord.DMChannel):
                 asyncio.create_task(self._process_agent_reply(message))
@@ -1349,7 +1353,6 @@ class DeluxeBot(commands.Bot):
                     f"Removed `{', '.join(removed_names)}` | Still locked: `{len(self.global_slides)}`",
                 )
 
-            # Clear all global targets
             for entry in self.global_slides.values():
                 if entry.get("media"):
                     media_to_check.add(entry["media"])
@@ -1592,9 +1595,14 @@ class DeluxeBot(commands.Bot):
                 pass
 
 
-# --- RENDER KEEP-ALIVE + GLOBAL GC ---
+# --- RENDER KEEP-ALIVE + LIVE DIAGNOSTICS + GLOBAL GC ---
 async def health_check(_):
-    return web.Response(text="OK")
+    return web.Response(
+        text=(
+            f"OK | ready={len(BOT_STATUS['ready_ids'])}/{BOT_STATUS['total']} "
+            f"| user={BOT_STATUS['user']} | err={BOT_STATUS['last_error']}"
+        )
+    )
 
 
 async def global_gc_loop():
@@ -1608,7 +1616,9 @@ async def run_bot(token: str):
     try:
         await bot.start(token)
     except Exception as e:
-        print(f"[!] Token error: {e}")
+        BOT_STATUS["last_error"] = f"{type(e).__name__}: {str(e)[:160]}"
+        print(f"[!] Bot start failed: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+        traceback.print_exc(file=sys.stderr)
 
 
 async def main():
@@ -1617,20 +1627,26 @@ async def main():
     connector = aiohttp.TCPConnector(limit=25, ttl_dns_cache=300)
     http_session = aiohttp.ClientSession(connector=connector)
 
-    await sync_groq_models()
-
+    # Start web server first so Render binds the port immediately
     app = web.Application()
     app.router.add_get("/", health_check)
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
+    print(f"[WEB] Listening on port {PORT}", flush=True)
+
+    await sync_groq_models()
 
     tokens = [t.strip() for t in RAW_TOKENS.split(",") if t.strip()]
+    BOT_STATUS["total"] = len(tokens)
     if not tokens:
+        BOT_STATUS["last_error"] = "DISCORD_TOKENS is empty"
         raise RuntimeError("Missing DISCORD_TOKENS environment variable")
 
     asyncio.create_task(global_gc_loop())
     await asyncio.gather(*(run_bot(t) for t in tokens))
+    # Keeps HTTP diagnostic page reachable if all tokens fail
+    await asyncio.sleep(3600)
 
 
 if __name__ == "__main__":
