@@ -101,7 +101,7 @@ GUARD_MEDIA_SYSTEM = (
 )
 
 
-# --- NEXT-LEVEL TYPOGRAPHY, HOMOGLYPH & SYMBOL SHIELD ENGINE ---
+# --- HEAVY SYMBOL-FONT, SYMBOL SHIELD & TYPOGRAPHY ENGINE ---
 def _build_range_table(
     up_start: int,
     lo_start: int,
@@ -132,7 +132,23 @@ DOUBLE_STRUCK_EXCEPTIONS = {
     "P": "\u2119", "Q": "\u211A", "R": "\u211D", "Z": "\u2124",
 }
 
+# Heavy symbols-as-text font table (used by default in ^guard font — universal rendering, zero tofu, no 7 for t)
+_SYMFONT_PAIRS = {
+    "a": "@", "b": "β", "c": "¢", "d": "∂", "e": "€", "f": "ƒ", "g": "ɢ",
+    "h": "ħ", "i": "¡", "j": "ĵ", "k": "κ", "l": "ℓ", "m": "м", "n": "η",
+    "o": "ø", "p": "ρ", "q": "φ", "r": "я", "s": "$", "t": "†", "u": "µ",
+    "v": "√", "w": "ω", "x": "×", "y": "¥", "z": "ζ",
+    "A": "Δ", "B": "฿", "C": "¢", "D": "Đ", "E": "€", "F": "ƒ", "G": "ɢ",
+    "H": "Ħ", "I": "¡", "J": "Ĵ", "K": "κ", "L": "£", "M": "м", "N": "И",
+    "O": "Ø", "P": "₱", "Q": "Φ", "R": "®", "S": "§", "T": "†", "U": "µ",
+    "V": "√", "W": "₩", "X": "×", "Y": "¥", "Z": "Ƶ",
+    "0": "𝟎", "1": "𝟏", "2": "𝟐", "3": "𝟑", "4": "𝟒",
+    "5": "𝟓", "6": "𝟔", "7": "𝟕", "8": "𝟖", "9": "𝟗",
+}
+SYMFONT_TABLE: dict[int, str] = {ord(k): v for k, v in _SYMFONT_PAIRS.items()}
+
 FONT_TABLES: dict[str, dict[int, str]] = {
+    "sym": SYMFONT_TABLE,
     "sans": _build_range_table(0x1D5A0, 0x1D5BA, digit_start=0x1D7E2),
     "bold": _build_range_table(0x1D5D4, 0x1D5EE, digit_start=0x1D7EC),
     "italic": _build_range_table(0x1D608, 0x1D622),
@@ -157,20 +173,16 @@ ANIMATE_FONT_CYCLE = (
     "sans",
 )
 
-# Top eye-catching presets used when ^guard font mix is active
-MIX_GUARD_FONTS = ("bold", "bolditalic", "smallcaps", "serif", "mono", "serifitalic")
+MIX_GUARD_FONTS = ("sym", "bold", "bolditalic", "smallcaps", "serif", "mono")
 
-# Visually identical rare Unicode lookalikes (100% readable to humans, breaks ASCII automod)
-HOMOGLYPH_MAP = {
-    "a": "\u0430", "c": "\u0441", "e": "\u0435", "i": "\u0456", "j": "\u0458",
-    "o": "\u043e", "p": "\u0440", "s": "\u0455", "x": "\u0445", "y": "\u0443",
-    "A": "\u0410", "B": "\u0412", "C": "\u0421", "E": "\u0415", "H": "\u041d",
-    "I": "\u0406", "K": "\u041a", "M": "\u041c", "O": "\u041e", "P": "\u0420",
-    "S": "\u0405", "T": "\u0422", "X": "\u0425",
+# ^guard symbol shield map (no 7 for t -> uses †; covers vowels & key consonants)
+GUARD_SYMBOL_MAP = {
+    "a": "@", "c": "¢", "e": "3", "i": "1", "o": "0",
+    "s": "$", "t": "†", "u": "*", "x": "×", "y": "¥",
 }
 
-# Clean readable symbol map (uses † for t instead of 7)
-CLEAN_SYMBOL_MAP = {
+# Light symbol map for ^aislide
+AISLIDE_SYMBOL_MAP = {
     "a": "@", "e": "3", "i": "1", "o": "0", "s": "$", "t": "†", "u": "*",
 }
 
@@ -218,52 +230,82 @@ def _is_risky_token(tok: str) -> bool:
     return bool(clean in PROTECT_WORDS or ROOT_BAD_REGEX.search(tok))
 
 
-def _symbolize_token_clean(tok: str, max_swaps: int | None = None, font_table: dict[int, str] | None = None) -> str:
+def _insert_zw_breaks(word: str) -> str:
+    """Inserts invisible zero-width breaks inside any word so automated scanners fail to tokenize it."""
+    if len(word) <= 1:
+        return word + "\u200b"
+    if len(word) <= 4:
+        return word[0] + "\u200b" + word[1:]
+    # Longer words get breaks every 2 characters
+    parts = [word[i : i + 2] for i in range(0, len(word), 2)]
+    return "\u200b".join(parts)
+
+
+def guard_symbol_shield_all(text: str) -> str:
     """
-    Clean, readable symbol substitution (no 7 for t; uses †) + zero-width space break.
-    If max_swaps is set (e.g. 2 for aislide), swaps only 1-2 letters and styles the rest cleanly.
+    ^guard (Zero-Skip Symbol Shield):
+    Edits EVERY SINGLE message you send (even short words & numbers) using readable symbols
+    (@ 3 1 0 $ † * ¢ × ¥) + invisible zero-width breaks so report/automod filters cannot match words.
     """
+    out_lines = []
+    for line in text.split("\n"):
+        new_tokens = []
+        for tok in line.split(" "):
+            if not tok or SPECIAL_TOKEN_RE.match(tok):
+                new_tokens.append(tok)
+                continue
+
+            swapped_chars = [GUARD_SYMBOL_MAP.get(ch.lower(), ch) for ch in tok]
+            joined = "".join(swapped_chars)
+            new_tokens.append(_insert_zw_breaks(joined))
+        out_lines.append(" ".join(new_tokens))
+    return "\n".join(out_lines)
+
+
+def guard_heavy_symbol_font(text: str, preset: str = "sym") -> str:
+    """
+    ^guard font (Heavy Symbols-as-Text Font):
+    Default ('sym') converts EVERY letter and digit into heavy symbol glyphs
+    (@ β ¢ ∂ € ƒ ɢ ħ ¡ ĵ κ ℓ м η ø ρ φ я $ † µ √ ω × ¥ ζ) + invisible zero-width breaks.
+    Also supports optional presets (bold, bolditalic, smallcaps, mono, serif, mix, etc.).
+    """
+    chosen = random.choice(MIX_GUARD_FONTS) if preset == "mix" else preset
+    table = FONT_TABLES.get(chosen, SYMFONT_TABLE)
+
+    out_lines = []
+    for line in text.split("\n"):
+        new_tokens = []
+        for tok in line.split(" "):
+            if not tok or SPECIAL_TOKEN_RE.match(tok):
+                new_tokens.append(tok)
+                continue
+
+            styled = tok.translate(table)
+            new_tokens.append(_insert_zw_breaks(styled))
+        out_lines.append(" ".join(new_tokens))
+    return "\n".join(out_lines)
+
+
+def _symbolize_token_aislide(tok: str, max_swaps: int, font_table: dict[int, str]) -> str:
+    """Light symboling (1-2 clean swaps using @/3/1/0/$/†/*, never 7) + bold font + zero-width break."""
     chars = list(tok)
     out = []
     swaps = 0
     for idx, ch in enumerate(chars):
-        rep = CLEAN_SYMBOL_MAP.get(ch.lower())
-        can_swap = rep is not None and (max_swaps is None or (swaps < max_swaps and idx > 0))
-        if can_swap:
+        rep = AISLIDE_SYMBOL_MAP.get(ch.lower())
+        if rep is not None and swaps < max_swaps and idx > 0:
             out.append(rep)
             swaps += 1
         else:
-            out.append(ch.translate(font_table) if font_table else ch)
+            out.append(ch.translate(font_table))
         if idx == 0 and len(chars) >= 3:
             out.append("\u200b")
 
     res = "".join(out)
-    if swaps == 0 and any(c.isalpha() for c in tok) and len(res) >= 2:
-        if max_swaps is not None and len(chars) >= 3:
-            first = chars[0].translate(font_table) if font_table else chars[0]
-            rest = "".join(c.translate(font_table) if font_table else c for c in chars[2:])
-            res = f"{first}\u200b*{rest}"
-        else:
-            res = res[0] + "\u200b" + res[1:]
-    return res
-
-
-def _homoglyph_token(tok: str) -> str:
-    """Visually identical rare Unicode cloak + zero-width break."""
-    out = []
-    changed = False
-    for ch in tok:
-        rep = HOMOGLYPH_MAP.get(ch)
-        if rep:
-            out.append(rep)
-            changed = True
-        else:
-            out.append(ch)
-    res = "".join(out)
-    if not changed and any(c.isalpha() for c in res) and len(res) >= 2:
-        res = res[0] + "\u200b" + res[1:]
-    elif len(res) >= 4:
-        res = res[:2] + "\u200b" + res[2:]
+    if swaps == 0 and any(c.isalpha() for c in tok) and len(chars) >= 3:
+        first = chars[0].translate(font_table)
+        rest = "".join(c.translate(font_table) for c in chars[2:])
+        res = f"{first}\u200b*{rest}"
     return res
 
 
@@ -285,75 +327,8 @@ def apply_font_preserving_specials(text: str, font_name: str, zw_on_risky: bool 
     return "\n".join(out_lines)
 
 
-def guard_stealth_all(text: str) -> str:
-    """
-    Default ^guard (Stealth Shield):
-    - Normal words: visually identical rare Unicode lookalikes + invisible breaks.
-    - Bad/trigger words: clean readable symbol-mask (max 2 swaps, uses † for t) + invisible break.
-    """
-    out_lines = []
-    for line in text.split("\n"):
-        new_tokens = []
-        for tok in line.split(" "):
-            if not tok or SPECIAL_TOKEN_RE.match(tok) or not any(c.isalpha() for c in tok):
-                new_tokens.append(tok)
-                continue
-            if _is_risky_token(tok):
-                new_tokens.append(_symbolize_token_clean(tok, max_swaps=2))
-            else:
-                new_tokens.append(_homoglyph_token(tok))
-        out_lines.append(" ".join(new_tokens))
-    return "\n".join(out_lines)
-
-
-def guard_symbol_all(text: str) -> str:
-    """^guard symbol: clean readable symbols on every message (uses † for t) + invisible breaks."""
-    out_lines = []
-    for line in text.split("\n"):
-        new_tokens = []
-        for tok in line.split(" "):
-            if not tok or SPECIAL_TOKEN_RE.match(tok) or not any(c.isalpha() for c in tok):
-                new_tokens.append(tok)
-                continue
-            new_tokens.append(_symbolize_token_clean(tok, max_swaps=None))
-        out_lines.append(" ".join(new_tokens))
-    return "\n".join(out_lines)
-
-
-def guard_font_all(text: str, preset: str = "bold") -> str:
-    """
-    Fixed ^guard font:
-    - Defaults to crisp, eye-catching 'bold' (with stylized digits 0-9) instead of near-invisible sans.
-    - Supports 'mix' (rotates sleek non-cringe fonts per message) and all 9 named presets.
-    - Zero cluttered symbols; risky words get an invisible zero-width break inside the font so they stay clean & safe.
-    """
-    chosen = random.choice(MIX_GUARD_FONTS) if preset == "mix" else preset
-    base_table = FONT_TABLES.get(chosen, FONT_TABLES["bold"])
-    accent_table = FONT_TABLES["bolditalic"] if chosen == "bold" else FONT_TABLES["bold"]
-
-    out_lines = []
-    for line in text.split("\n"):
-        new_tokens = []
-        for tok in line.split(" "):
-            if not tok or SPECIAL_TOKEN_RE.match(tok) or not any(c.isalnum() for c in tok):
-                new_tokens.append(tok)
-                continue
-            if _is_risky_token(tok):
-                styled = tok.translate(accent_table)
-                if len(styled) >= 3:
-                    styled = styled[:2] + "\u200b" + styled[2:]
-                new_tokens.append(styled)
-            else:
-                new_tokens.append(tok.translate(base_table))
-        out_lines.append(" ".join(new_tokens))
-    return "\n".join(out_lines)
-
-
 def style_roast_text(text: str, force_caps: bool = False) -> str:
-    """
-    Sleek Math Sans-Serif roast with LIGHT symboling (1-2 clean swaps using @/3/1/0/$/†/*, never 7 for t)
-    on punch/trigger words so it stays crisp, readable, and automod-proof.
-    """
+    """Sleek Math Sans-Serif roast with light symboling (1-2 swaps on punch words, uses † for t)."""
     if force_caps:
         text = text.upper()
 
@@ -376,12 +351,11 @@ def style_roast_text(text: str, force_caps: bool = False) -> str:
                 continue
 
             if _is_risky_token(tok):
-                styled_tokens.append(_symbolize_token_clean(tok, max_swaps=2, font_table=bold_tbl))
+                styled_tokens.append(_symbolize_token_aislide(tok, max_swaps=2, font_table=bold_tbl))
                 sym_applied += 1
             else:
                 styled_tokens.append(tok.translate(sans_tbl))
 
-        # Guarantee a subtle touch of symboling (1-2 key words) even if roast had no explicit trigger words
         if sym_applied < 2:
             candidates = [
                 i for i, t in enumerate(tokens)
@@ -391,7 +365,7 @@ def style_roast_text(text: str, force_caps: bool = False) -> str:
             ]
             random.shuffle(candidates)
             for idx in candidates[: (2 - sym_applied)]:
-                styled_tokens[idx] = _symbolize_token_clean(tokens[idx], max_swaps=1, font_table=bold_tbl)
+                styled_tokens[idx] = _symbolize_token_aislide(tokens[idx], max_swaps=1, font_table=bold_tbl)
 
         out_lines.append(" ".join(styled_tokens))
 
@@ -621,14 +595,13 @@ class DeluxeBot(commands.Bot):
         self.active_slides: dict[int, dict] = {}
         self.slide_locks: dict[int, asyncio.Lock] = {}
         self.slide_pending: dict[int, int] = {}
-        # {channel_id: {user_id: [emoji1, emoji2, ...]}}
         self.active_reacts: dict[int, dict[int, list[str]]] = {}
         self.vc_target: tuple[int | None, int] | None = None
         self._vc_loaded: bool = False
 
-        # Guard state: "off", "stealth", "symbol", or "font"
+        # Guard state: "off", "symbol" (^guard), or "font" (^guard font)
         self.guard_mode: str = "off"
-        self.guard_font_preset: str = "bold"
+        self.guard_font_preset: str = "sym"
 
         # Reference-counted tracker so ^guard / ^animate never hijack ^agent or ^aislide messages
         self.internal_outgoing: dict[str, int] = {}
@@ -865,7 +838,7 @@ class DeluxeBot(commands.Bot):
         for key in [k for k, ts in self.agent_cooldowns.items() if now - ts > 180]:
             self.agent_cooldowns.pop(key, None)
 
-    # --- 3-MODE GUARD ENGINE (STEALTH / SYMBOL / FONT + AI BAN & MEDIA SHIELD) ---
+    # --- ZERO-SKIP GUARD ENGINE (^guard = FULL SYMBOL SHIELD | ^guard font = HEAVY SYMBOL-TEXT FONT) ---
     async def _handle_guard(self, message: discord.Message) -> tuple[bool, str]:
         text = message.content.strip()
 
@@ -891,16 +864,14 @@ class DeluxeBot(commands.Bot):
                 pass
             return True, ""
 
-        # 3. 0ms instant edit according to active guard mode
+        # 3. 0ms zero-skip instant edit on EVERY single message
         current_text = text
-        if self.guard_mode == "stealth":
-            shielded = guard_stealth_all(text)
-        elif self.guard_mode == "symbol":
-            shielded = guard_symbol_all(text)
+        if self.guard_mode == "symbol":
+            shielded = guard_symbol_shield_all(text)
         else:
-            shielded = guard_font_all(text, preset=self.guard_font_preset)
+            shielded = guard_heavy_symbol_font(text, preset=self.guard_font_preset)
 
-        if shielded != text:
+        if shielded and shielded != text:
             try:
                 await message.edit(content=shielded)
                 current_text = shielded
@@ -1277,9 +1248,8 @@ class DeluxeBot(commands.Bot):
 
         @self.command()
         async def autoreact(ctx, *args):
-            """^autoreact @u1 @u2 <emoji1> <emoji2>... (supports single or multiple emojis in any order)"""
+            """^autoreact @u1 @u2 <emoji1> <emoji2>... (single or multiple emojis in any order)"""
             emoji_list = [a.strip() for a in args if a.strip() and not re.fullmatch(r"<@!?\d+>", a.strip())]
-            # Deduplicate while preserving order, cap at 5 emojis per message for rate-limit safety
             seen = set()
             unique_emojis = []
             for e in emoji_list:
@@ -1358,47 +1328,41 @@ class DeluxeBot(commands.Bot):
                 pass
 
         @self.command()
-        async def guard(ctx, mode: str = "stealth", preset: str = "bold"):
+        async def guard(ctx, mode: str = "symbol", preset: str = "sym"):
             """
-            ^guard                       -> Stealth Shield (rare lookalikes + light swear mask + AI)
-            ^guard symbol                -> Clean symbols on every message (uses † for t) + AI
-            ^guard font [preset|mix]     -> Sleek non-cringe fonts (defaults to bold; supports mix & 9 presets)
+            ^guard                       -> Zero-Skip Symbol Shield on EVERY message + AI ban/media delete
+            ^guard font                  -> Heavy symbols-as-text font on EVERY message + AI ban/media delete
+            ^guard font [preset|mix]     -> Optional font preset (sym, bold, bolditalic, smallcaps, serif, mono, mix)
             """
             m = mode.lower().strip()
             valid_presets = set(FONT_TABLES.keys()) | {"mix"}
 
-            if m in valid_presets:
-                self.guard_mode = "font"
-                self.guard_font_preset = m
-                sample = guard_font_all("forb1d deluxe 2026", preset=m)
-                await self.flash_confirm(
-                    ctx.message,
-                    f"GUARD FONT ({m.upper()})",
-                    f"Every msg auto-styled cleanly: {sample}",
-                )
-            elif m in ("font", "fonts", "style"):
+            if m in ("font", "fonts", "style"):
                 self.guard_mode = "font"
                 p = preset.lower().strip()
-                self.guard_font_preset = p if p in valid_presets else "bold"
-                sample = guard_font_all("forb1d deluxe 2026", preset=self.guard_font_preset)
+                self.guard_font_preset = p if p in valid_presets else "sym"
+                sample = guard_heavy_symbol_font("forbid guard on", preset=self.guard_font_preset)
                 await self.flash_confirm(
                     ctx.message,
                     f"GUARD FONT ({self.guard_font_preset.upper()})",
-                    f"Every msg auto-styled cleanly: {sample}",
+                    f"Heavy symbol-text active on every msg: {sample}",
                 )
-            elif m in ("symbol", "symbols", "leet"):
-                self.guard_mode = "symbol"
+            elif m in valid_presets:
+                self.guard_mode = "font"
+                self.guard_font_preset = m
+                sample = guard_heavy_symbol_font("forbid guard on", preset=m)
                 await self.flash_confirm(
                     ctx.message,
-                    "GUARD ON (SYMBOL SHIELD)",
-                    "Every msg auto-edited with clean symbols (`†` for `t`) + AI ban/media shield.",
+                    f"GUARD FONT ({m.upper()})",
+                    f"Active on every msg: {sample}",
                 )
             else:
-                self.guard_mode = "stealth"
+                self.guard_mode = "symbol"
+                sample = guard_symbol_shield_all("forbid guard on")
                 await self.flash_confirm(
                     ctx.message,
-                    "GUARD ON (STEALTH SHIELD)",
-                    "Clean lookalike cloak + light swear shield (`†` for `t`) + AI ban/media delete.",
+                    "GUARD ON (ZERO-SKIP SYMBOL SHIELD)",
+                    f"Every single message shielded: {sample}",
                 )
 
         @self.command()
@@ -1499,9 +1463,8 @@ class DeluxeBot(commands.Bot):
                 "> **^autoreact @u1 @u2 `<emoji1>` `<emoji2>`** / **^unautoreact** — Multi-emoji auto-react on targeted users\n"
                 "> **^animate** / **^unanimate** — Morphs your latest message across 9 sleek fonts every 2.0–2.5s\n"
                 "> **^aura `<text>`** — Luxury framed typographic display drop (mobile & PC)\n"
-                "> **^guard** — Clean stealth lookalike cloak + light swear shield + AI ban/media delete\n"
-                "> **^guard symbol** — Clean symbols on every message (`†` for `t`)\n"
-                "> **^guard font `[bold|bolditalic|italic|smallcaps|serif|serifitalic|mono|double|sans|mix]`** — Next-level edited fonts\n"
+                "> **^guard** — Zero-skip symbol shield on every message + AI ban/media delete\n"
+                "> **^guard font `[sym|bold|bolditalic|smallcaps|serif|mono|mix]`** — Heavy symbols-as-text font on every message\n"
                 "> **^unguard** — Turn off guard\n"
                 "> **^snipe** / **^editsnipe** — Reveal last deleted or edited message in this chat\n"
                 "> **^vc `<channel_id>`** / **^unvc** — 24/7 zero-bandwidth VC lock with Render restart auto-rejoin\n"
