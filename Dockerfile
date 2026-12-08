@@ -12,7 +12,7 @@ WORKDIR /app
 COPY main.py .
 
 RUN pip install --no-cache-dir \
-    git+[https://github.com/dolfies/discord.py-self.git](https://github.com/dolfies/discord.py-self.git) \
+    git+https://github.com/dolfies/discord.py-self.git \
     aiohttp
 
 CMD ["python", "-u", "main.py"]
