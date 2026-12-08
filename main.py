@@ -373,7 +373,22 @@ def format_ago(ts: float) -> str:
     return f"{hrs}h {mins}m"
 
 
-# --- LIVE GROQ MODEL AUTO-SYNC & REQUEST ENGINE ---
+def _extract_retry_after(exc: discord.HTTPException, attempt: int) -> float:
+    """Safely extracts Discord's Retry-After delay (clamped to 1.5s–60s)."""
+    ra = getattr(exc, "retry_after", None)
+    if ra is None and getattr(exc, "response", None) is not None:
+        hdr = exc.response.headers.get("Retry-After") or exc.response.headers.get("X-RateLimit-Reset-After")
+        if hdr:
+            try:
+                ra = float(hdr)
+            except (TypeError, ValueError):
+                ra = None
+    if ra is None:
+        ra = min(4.0 * (2 ** attempt), 30.0)
+    return max(1.5, min(float(ra), 60.0))
+
+
+# --- LIVE GROQ MODEL AUTO-SYNC & AUTO-RETRY REQUEST ENGINE ---
 async def sync_groq_models() -> tuple[bool, str]:
     global ROAST_MODELS, GUARD_MODELS, VISION_MODEL
     if not GROQ_API_KEY:
@@ -383,33 +398,45 @@ async def sync_groq_models() -> tuple[bool, str]:
 
     assert sync_lock is not None
     async with sync_lock:
-        try:
-            async with http_session.get(
-                GROQ_MODELS_URL,
-                headers=GROQ_HEADERS,
-                timeout=aiohttp.ClientTimeout(total=10),
-            ) as resp:
-                if resp.status != 200:
+        last_err = "Unknown sync error"
+        all_ids: list[str] = []
+
+        for attempt in range(3):
+            try:
+                async with http_session.get(
+                    GROQ_MODELS_URL,
+                    headers=GROQ_HEADERS,
+                    timeout=aiohttp.ClientTimeout(total=10),
+                ) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        all_ids = [
+                            m["id"] for m in data.get("data", [])
+                            if m.get("id") and m.get("active", True)
+                        ]
+                        last_err = ""
+                        break
                     body = (await resp.text())[:200].replace("\n", " ")
-                    err = f"HTTP {resp.status} listing models: {body}"
-                    print(f"[GROQ SYNC ERROR] {err}", flush=True)
-                    return False, err
-                data = await resp.json()
-                all_ids = [
-                    m["id"] for m in data.get("data", [])
-                    if m.get("id") and m.get("active", True)
-                ]
-        except Exception as e:
-            err = f"{type(e).__name__}: {e}"
-            print(f"[GROQ SYNC EXCEPTION] {err}", flush=True)
-            return False, err
+                    last_err = f"HTTP {resp.status} listing models: {body}"
+                    print(f"[GROQ SYNC ERROR] {last_err}", flush=True)
+                    if resp.status in (429, 500, 502, 503, 504) and attempt < 2:
+                        await asyncio.sleep(1.5 * (attempt + 1))
+                        continue
+                    return False, last_err
+            except Exception as e:
+                last_err = f"{type(e).__name__}: {e}"
+                print(f"[GROQ SYNC EXCEPTION] {last_err}", flush=True)
+                if attempt < 2:
+                    await asyncio.sleep(1.5 * (attempt + 1))
+                    continue
+                return False, last_err
 
         chat_models = [
             mid for mid in all_ids
             if not any(bad in mid.lower() for bad in NON_CHAT_FILTERS)
         ]
         if not chat_models:
-            return False, f"No active chat models on this Groq key ({len(all_ids)} total)"
+            return False, last_err or f"No active chat models on this Groq key ({len(all_ids)} total)"
 
         def roast_rank(mid: str) -> int:
             m = mid.lower()
@@ -478,35 +505,44 @@ async def groq_chat_messages(
     last_err = "Unknown error"
     for model in models:
         payload = _build_groq_payload(model, messages, max_tokens, temp, is_roast=(mode == "roast"))
-        try:
-            async with http_session.post(
-                GROQ_URL,
-                json=payload,
-                headers=GROQ_HEADERS,
-                timeout=aiohttp.ClientTimeout(total=15),
-            ) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    raw = (data["choices"][0]["message"].get("content") or "").strip()
-                    text = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
-                    if not text:
-                        last_err = f"Empty output on {model}"
-                        continue
-                    low = text.lower()
-                    if mode == "roast" and low.startswith(("i cannot", "i can't", "sorry, i", "as an ai", "i apologize")):
-                        last_err = f"Refusal on {model}"
-                        print(f"[GROQ REFUSAL] {model}: {text[:90]}", flush=True)
-                        continue
-                    return text, model, ""
-                else:
-                    body = (await resp.text())[:220].replace("\n", " ")
-                    last_err = f"HTTP {resp.status} ({model}): {body}"
-                    print(f"[GROQ ERROR] {last_err}", flush=True)
-                    if resp.status == 401:
-                        return None, model, "HTTP 401 Invalid GROQ_API_KEY"
-        except Exception as e:
-            last_err = f"{type(e).__name__} ({model}): {e}"
-            print(f"[GROQ EXCEPTION] {last_err}", flush=True)
+        for attempt in range(2):
+            try:
+                async with http_session.post(
+                    GROQ_URL,
+                    json=payload,
+                    headers=GROQ_HEADERS,
+                    timeout=aiohttp.ClientTimeout(total=15),
+                ) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        raw = (data["choices"][0]["message"].get("content") or "").strip()
+                        text = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
+                        if not text:
+                            last_err = f"Empty output on {model}"
+                            break
+                        low = text.lower()
+                        if mode == "roast" and low.startswith(("i cannot", "i can't", "sorry, i", "as an ai", "i apologize")):
+                            last_err = f"Refusal on {model}"
+                            print(f"[GROQ REFUSAL] {model}: {text[:90]}", flush=True)
+                            break
+                        return text, model, ""
+                    else:
+                        body = (await resp.text())[:220].replace("\n", " ")
+                        last_err = f"HTTP {resp.status} ({model}): {body}"
+                        print(f"[GROQ ERROR] {last_err}", flush=True)
+                        if resp.status == 401:
+                            return None, model, "HTTP 401 Invalid GROQ_API_KEY"
+                        if resp.status in (429, 500, 502, 503, 504) and attempt == 0:
+                            await asyncio.sleep(1.2)
+                            continue
+                        break
+            except Exception as e:
+                last_err = f"{type(e).__name__} ({model}): {e}"
+                print(f"[GROQ EXCEPTION] {last_err}", flush=True)
+                if attempt == 0:
+                    await asyncio.sleep(1.0)
+                    continue
+                break
 
     return None, "", last_err
 
@@ -544,19 +580,27 @@ async def groq_vision_unsafe(image_url: str, caption: str = "") -> bool:
     ]
     payload = _build_groq_payload(VISION_MODEL, messages, max_out=12, temp=0.0, is_roast=False)
 
-    try:
-        async with http_session.post(
-            GROQ_URL,
-            json=payload,
-            headers=GROQ_HEADERS,
-            timeout=aiohttp.ClientTimeout(total=12),
-        ) as resp:
-            if resp.status == 200:
-                data = await resp.json()
-                raw = (data["choices"][0]["message"].get("content") or "").strip().upper()
-                return "UNSAFE" in raw
-    except Exception as e:
-        print(f"[GROQ VISION ERROR] {e}", flush=True)
+    for attempt in range(2):
+        try:
+            async with http_session.post(
+                GROQ_URL,
+                json=payload,
+                headers=GROQ_HEADERS,
+                timeout=aiohttp.ClientTimeout(total=12),
+            ) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    raw = (data["choices"][0]["message"].get("content") or "").strip().upper()
+                    return "UNSAFE" in raw
+                if resp.status in (429, 500, 502, 503, 504) and attempt == 0:
+                    await asyncio.sleep(1.2)
+                    continue
+                return False
+        except Exception as e:
+            print(f"[GROQ VISION ERROR] {e}", flush=True)
+            if attempt == 0:
+                await asyncio.sleep(1.0)
+                continue
     return False
 
 
@@ -583,6 +627,9 @@ class DeluxeBot(commands.Bot):
             chunk_guilds_at_startup=False,  # Cuts ~80% Gateway bandwidth
             max_messages=40,                # Prevents RAM creep / OOM
         )
+        # Universal 429 cooldown tracker across all commands
+        self.rate_limit_until: float = 0.0
+
         # GLOBAL cross-server slide registry (persists across hours/servers until ^unaislide):
         # {user_id: {"name": str, "ping_enabled": bool, "media": str | None, "recent": list[str], "last_bot_reply": float}}
         self.global_slides: dict[int, dict] = {}
@@ -621,6 +668,46 @@ class DeluxeBot(commands.Bot):
 
         self._register_commands()
 
+    # --- UNIVERSAL AUTO-RETRY WRAPPER (APPLIES TO EVERY COMMAND & DISCORD CALL) ---
+    async def wait_rate_limit(self):
+        """Pauses cleanly if a global/shared-IP 429 cooldown is currently active."""
+        rem = self.rate_limit_until - time.monotonic()
+        if rem > 0:
+            await asyncio.sleep(min(rem, 60.0))
+
+    async def safe_call(self, coro_factory, retries: int = 3):
+        """
+        Universal auto-retry for any Discord API action (edit, delete, reply, react, fetch).
+        - Retries automatically on 429 (respecting Retry-After) and 5xx / transient network errors.
+        - Never retries 401/403/404 (Missing Access, Deleted, Forbidden) to avoid invalid-request bans.
+        """
+        for attempt in range(retries):
+            await self.wait_rate_limit()
+            try:
+                return await coro_factory()
+            except discord.HTTPException as e:
+                if e.status in (400, 401, 403, 404):
+                    return None
+                if e.status == 429:
+                    wait = _extract_retry_after(e, attempt) + random.uniform(0.25, 0.75)
+                    if wait >= 5.0:
+                        self.rate_limit_until = max(self.rate_limit_until, time.monotonic() + wait)
+                        BOT_STATUS["last_error"] = f"429 cooldown ({wait:.0f}s) — auto-retrying"
+                    if attempt < retries - 1:
+                        await asyncio.sleep(wait)
+                        continue
+                    return None
+                if e.status >= 500 and attempt < retries - 1:
+                    await asyncio.sleep(1.5 * (attempt + 1))
+                    continue
+                return None
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+                if attempt < retries - 1:
+                    await asyncio.sleep(1.5 * (attempt + 1))
+                    continue
+                return None
+        return None
+
     def _store_capped(self, cache: dict, key, data, limit: int = 50):
         cache[key] = data
         if len(cache) > limit:
@@ -646,12 +733,9 @@ class DeluxeBot(commands.Bot):
         try:
             existing = getattr(self.user, "note", None) or ""
             if not existing:
-                try:
-                    get_route = discord.http.Route("GET", "/users/@me/notes/{user_id}", user_id=self.user.id)
-                    data = await self.http.request(get_route)
-                    existing = (data.get("note") or "") if isinstance(data, dict) else ""
-                except discord.HTTPException:
-                    existing = ""
+                get_route = discord.http.Route("GET", "/users/@me/notes/{user_id}", user_id=self.user.id)
+                data = await self.safe_call(lambda: self.http.request(get_route))
+                existing = (data.get("note") or "") if isinstance(data, dict) else ""
 
             cleaned = re.sub(r"\s*\[dlx_vc:[^\]]+\]", "", existing).strip()
             if target:
@@ -662,19 +746,16 @@ class DeluxeBot(commands.Bot):
                 new_note = cleaned
 
             put_route = discord.http.Route("PUT", "/users/@me/notes/{user_id}", user_id=self.user.id)
-            await self.http.request(put_route, json={"note": new_note[:256]})
+            await self.safe_call(lambda: self.http.request(put_route, json={"note": new_note[:256]}))
         except Exception as e:
             print(f"[VC PERSIST WARN] {e}", flush=True)
 
     async def load_vc_state(self) -> tuple[int | None, int] | None:
         note = getattr(self.user, "note", None) or ""
         if not note:
-            try:
-                get_route = discord.http.Route("GET", "/users/@me/notes/{user_id}", user_id=self.user.id)
-                data = await self.http.request(get_route)
-                note = (data.get("note") or "") if isinstance(data, dict) else ""
-            except Exception:
-                return None
+            get_route = discord.http.Route("GET", "/users/@me/notes/{user_id}", user_id=self.user.id)
+            data = await self.safe_call(lambda: self.http.request(get_route))
+            note = (data.get("note") or "") if isinstance(data, dict) else ""
 
         match = re.search(r"\[dlx_vc:(\d+):(\d+)\]", note)
         if match:
@@ -683,13 +764,20 @@ class DeluxeBot(commands.Bot):
             return (g_id if g_id != 0 else None, c_id)
         return None
 
-    async def safe_internal_reply(self, message: discord.Message, content: str, file=None) -> discord.Message | None:
-        """Sends an automated reply in ONE message without triggering ^guard or ^animate."""
+    async def safe_internal_reply(
+        self,
+        message: discord.Message,
+        content: str,
+        media_path: str | None = None,
+    ) -> discord.Message | None:
+        """Sends an automated reply in ONE message with auto-retry (re-opens media cleanly on retry)."""
         self.internal_outgoing[content] = self.internal_outgoing.get(content, 0) + 1
         try:
-            return await message.reply(content=content, file=file, mention_author=False)
-        except discord.HTTPException:
-            return None
+            def _send():
+                f = discord.File(media_path) if (media_path and os.path.exists(media_path)) else None
+                return message.reply(content=content, file=f, mention_author=False)
+
+            return await self.safe_call(_send, retries=3)
         finally:
             await asyncio.sleep(0.5)
             cnt = self.internal_outgoing.get(content, 1) - 1
@@ -706,24 +794,24 @@ class DeluxeBot(commands.Bot):
         delay: float = 2.4,
         strip_attachments: bool = False,
     ):
-        """Single-message confirmation (never re-uploads media; strips attachment on media commands)."""
+        """Single-message confirmation (never re-uploads media; auto-retries edit/delete on 429)."""
         prefix = "-# ↪ Forwarded\n" if self._is_dm_or_gc(msg.channel) else ""
         content = f"{prefix}> **◈ {to_small_caps(title)}**\n> {body}"
-        try:
-            if strip_attachments and msg.attachments:
-                try:
-                    await msg.edit(content=content, attachments=[])
-                except (TypeError, discord.HTTPException):
-                    await msg.edit(content=content)
-            else:
-                await msg.edit(content=content)
-            await asyncio.sleep(delay)
-            await msg.delete()
-        except discord.HTTPException:
+
+        edited = None
+        if strip_attachments and msg.attachments:
             try:
-                await msg.delete()
-            except discord.HTTPException:
-                pass
+                edited = await self.safe_call(lambda: msg.edit(content=content, attachments=[]))
+            except TypeError:
+                edited = await self.safe_call(lambda: msg.edit(content=content))
+            if edited is None:
+                edited = await self.safe_call(lambda: msg.edit(content=content))
+        else:
+            edited = await self.safe_call(lambda: msg.edit(content=content))
+
+        if edited is not None:
+            await asyncio.sleep(delay)
+        await self.safe_call(lambda: msg.delete())
 
     async def stop_active_animation(self):
         if self.animate_task and not self.animate_task.done():
@@ -737,14 +825,11 @@ class DeluxeBot(commands.Bot):
         if self.animate_current:
             msg, restore_text = self.animate_current
             self.animate_current = None
-            try:
-                if msg.content != restore_text:
-                    await msg.edit(content=restore_text)
-            except discord.HTTPException:
-                pass
+            if msg.content != restore_text:
+                await self.safe_call(lambda: msg.edit(content=restore_text), retries=2)
 
     async def _run_font_morph_animation(self, msg: discord.Message, base_text: str, restore_text: str):
-        """Morphs your exact message through 9 sleek fonts every randomized 2.0-2.5s."""
+        """Morphs your exact message through 9 sleek fonts every randomized 2.0-2.5s with 429 recovery."""
         self.animate_current = (msg, restore_text)
         if not any(c.isalnum() for c in base_text):
             return
@@ -761,22 +846,40 @@ class DeluxeBot(commands.Bot):
             idx = 0
             while True:
                 await asyncio.sleep(random.uniform(2.0, 2.5))
+                await self.wait_rate_limit()
                 frame = frames[idx % len(frames)]
-                await msg.edit(content=frame)
-                idx += 1
+                try:
+                    await msg.edit(content=frame)
+                    idx += 1
+                except discord.HTTPException as e:
+                    if e.status == 429:
+                        wait = _extract_retry_after(e, 0) + random.uniform(0.5, 1.5)
+                        if wait >= 5.0:
+                            self.rate_limit_until = max(self.rate_limit_until, time.monotonic() + wait)
+                        await asyncio.sleep(wait)
+                        continue
+                    if e.status >= 500:
+                        await asyncio.sleep(2.5)
+                        continue
+                    self.animate_current = None
+                    return
+                except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+                    await asyncio.sleep(2.5)
+                    continue
         except asyncio.CancelledError:
             raise
-        except discord.HTTPException:
-            self.animate_current = None
 
     async def join_vc_raw(self, guild_id: int | None, channel_id: int | None):
         """Raw Gateway Opcode 4: 24/7 VC connection with ~0 KB/s bandwidth & 0 PyNaCl RAM."""
         if self.ws:
-            await self.ws.voice_state(guild_id, channel_id, self_mute=True, self_deaf=True)
+            await self.safe_call(
+                lambda: self.ws.voice_state(guild_id, channel_id, self_mute=True, self_deaf=True),
+                retries=2,
+            )
 
     # --- GATEWAY EVENTS ---
     async def on_ready(self):
-        await self.change_presence(status=discord.Status.dnd)
+        await self.safe_call(lambda: self.change_presence(status=discord.Status.dnd), retries=2)
 
         BOT_STATUS["ready_ids"].add(self.user.id)
         BOT_STATUS["user"] = str(self.user)
@@ -798,7 +901,7 @@ class DeluxeBot(commands.Bot):
         print(f"[+] 24/7 DND (Red) Online: {self.user} ({self.user.id})", flush=True)
 
     async def on_resumed(self):
-        await self.change_presence(status=discord.Status.dnd)
+        await self.safe_call(lambda: self.change_presence(status=discord.Status.dnd), retries=2)
         if self.vc_target:
             await self.join_vc_raw(*self.vc_target)
 
@@ -870,7 +973,7 @@ class DeluxeBot(commands.Bot):
     async def keep_online_loop(self):
         """Locks account red DND 24/7 and prunes stale cooldown/typing caches."""
         if self.is_ready():
-            await self.change_presence(status=discord.Status.dnd)
+            await self.safe_call(lambda: self.change_presence(status=discord.Status.dnd), retries=2)
         now = time.time()
         for key in [k for k, ts in self.agent_cooldowns.items() if now - ts > 180]:
             self.agent_cooldowns.pop(key, None)
@@ -886,20 +989,14 @@ class DeluxeBot(commands.Bot):
             for att in message.attachments:
                 scan_url = get_scan_url(att)
                 if scan_url and await groq_vision_unsafe(scan_url, text):
-                    try:
-                        await message.delete()
-                    except discord.HTTPException:
-                        pass
+                    await self.safe_call(lambda: message.delete())
                     return True, ""
 
         if not text:
             return False, text
 
         if INSTANT_BAN_REGEX.search(text):
-            try:
-                await message.delete()
-            except discord.HTTPException:
-                pass
+            await self.safe_call(lambda: message.delete())
             return True, ""
 
         current_text = text
@@ -909,18 +1006,13 @@ class DeluxeBot(commands.Bot):
             shielded = guard_heavy_symbol_font(text, preset=self.guard_font_preset)
 
         if shielded and shielded != text:
-            try:
-                await message.edit(content=shielded)
+            edited = await self.safe_call(lambda: message.edit(content=shielded))
+            if edited is not None:
                 current_text = shielded
-            except discord.HTTPException:
-                pass
 
         verdict, _, _ = await groq_request("guard", GUARD_TEXT_SYSTEM, text, max_tokens=10, temp=0.0)
         if verdict and verdict.upper().startswith("DELETE"):
-            try:
-                await message.delete()
-            except discord.HTTPException:
-                pass
+            await self.safe_call(lambda: message.delete())
             return True, ""
 
         return False, current_text
@@ -962,18 +1054,35 @@ class DeluxeBot(commands.Bot):
 
             await asyncio.sleep(random.uniform(0.6, 1.3))
 
-            try:
-                async with message.channel.typing():
-                    reply, _, err = await groq_chat_messages("agent", messages, max_tokens=130, temp=0.75)
-                    if not reply:
-                        print(f"[AGENT ERROR] Groq failed: {err}", flush=True)
-                        reply = (
-                            f"Yo {message.author.display_name}, I'm FORBID AI AGENT — "
-                            f"FORB1D is {self.agent_note} rn. Drop your message here and I'll pass it to him."
-                        )
+            reply = None
+            for attempt in range(2):
+                await self.wait_rate_limit()
+                try:
+                    async with message.channel.typing():
+                        reply, _, err = await groq_chat_messages("agent", messages, max_tokens=130, temp=0.75)
+                        if not reply:
+                            print(f"[AGENT ERROR] Groq failed: {err}", flush=True)
+                            reply = (
+                                f"Yo {message.author.display_name}, I'm FORBID AI AGENT — "
+                                f"FORB1D is {self.agent_note} rn. Drop your message here and I'll pass it to him."
+                            )
+                        await asyncio.sleep(min(3.0, max(1.2, len(reply) * 0.025)))
+                    break
+                except discord.HTTPException as e:
+                    if e.status == 429 and attempt == 0:
+                        wait = _extract_retry_after(e, attempt) + random.uniform(0.3, 0.8)
+                        if wait >= 5.0:
+                            self.rate_limit_until = max(self.rate_limit_until, time.monotonic() + wait)
+                        await asyncio.sleep(wait)
+                        continue
+                    return
+                except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+                    if attempt == 0:
+                        await asyncio.sleep(1.5)
+                        continue
+                    return
 
-                    await asyncio.sleep(min(3.0, max(1.2, len(reply) * 0.025)))
-            except discord.HTTPException:
+            if not reply:
                 return
 
             status_sc = to_small_caps(self.agent_note)
@@ -1026,14 +1135,12 @@ class DeluxeBot(commands.Bot):
 
         att = ctx.message.attachments[0] if ctx.message.attachments else None
         if ctx.message.reference:
-            try:
-                ref = await ctx.channel.fetch_message(ctx.message.reference.message_id)
+            ref = await self.safe_call(lambda: ctx.channel.fetch_message(ctx.message.reference.message_id), retries=2)
+            if ref:
                 if not target_map and ref.author.id != self.user.id:
                     target_map[ref.author.id] = ref.author.display_name
                 if att is None and ref.attachments:
                     att = ref.attachments[0]
-            except discord.HTTPException:
-                pass
 
         if not target_map:
             cmd_name = "^aislideping" if ping_enabled else "^aislide"
@@ -1045,7 +1152,9 @@ class DeluxeBot(commands.Bot):
         if att and att.size <= 8 * 1024 * 1024:
             ext = os.path.splitext(att.filename)[1] or ".png"
             media_path = f"/tmp/dlx_media/{self.user.id}_{int(time.time() * 1000)}{ext}"
-            await att.save(media_path)
+            saved = await self.safe_call(lambda: att.save(media_path), retries=2)
+            if saved is None:
+                media_path = None
 
         old_replaced_media: set[str] = set()
         for uid, uname in target_map.items():
@@ -1127,44 +1236,54 @@ class DeluxeBot(commands.Bot):
                 start_t = time.monotonic()
                 await asyncio.sleep(min(1.2, max(0.35, opp_delay * 0.15)))
 
-                try:
-                    async with message.channel.typing():
-                        roast, _, err = await groq_request(
-                            "roast", HINGLISH_PACK_SYSTEM, user_prompt, max_tokens=max_tok, temp=0.95
-                        )
-                        if not roast:
-                            print(f"[AISLIDE ERROR] Groq failed: {err}", flush=True)
-                            return
+                final_text = None
+                for attempt in range(2):
+                    await self.wait_rate_limit()
+                    try:
+                        async with message.channel.typing():
+                            roast, _, err = await groq_request(
+                                "roast", HINGLISH_PACK_SYSTEM, user_prompt, max_tokens=max_tok, temp=0.95
+                            )
+                            if not roast:
+                                print(f"[AISLIDE ERROR] Groq failed: {err}", flush=True)
+                                return
 
-                        raw_roast = re.sub(r"^#{1,3}\s+", "", roast).strip().strip('"').strip("'")
-                        slide["recent"].append(raw_roast)
-                        if len(slide["recent"]) > 12:
-                            slide["recent"].pop(0)
+                            raw_roast = re.sub(r"^#{1,3}\s+", "", roast).strip().strip('"').strip("'")
+                            slide["recent"].append(raw_roast)
+                            if len(slide["recent"]) > 12:
+                                slide["recent"].pop(0)
 
-                        styled_roast = style_roast_text(raw_roast, force_caps=is_caps)
+                            styled_roast = style_roast_text(raw_roast, force_caps=is_caps)
 
-                        ping = ""
-                        if slide.get("ping_enabled") and random.random() < 0.35:
-                            ping = random.choice(["@everyone ", "@here "])
+                            ping = ""
+                            if slide.get("ping_enabled") and random.random() < 0.35:
+                                ping = random.choice(["@everyone ", "@here "])
 
-                        final_text = f"{header_prefix}{ping}{styled_roast}"
+                            final_text = f"{header_prefix}{ping}{styled_roast}"
 
-                        # Match opponent's exact typing/turnaround time
-                        remaining = opp_delay - (time.monotonic() - start_t)
-                        if remaining > 0:
-                            await asyncio.sleep(remaining)
-                except discord.HTTPException:
+                            # Match opponent's exact typing/turnaround time
+                            remaining = opp_delay - (time.monotonic() - start_t)
+                            if remaining > 0:
+                                await asyncio.sleep(remaining)
+                        break
+                    except discord.HTTPException as e:
+                        if e.status == 429 and attempt == 0:
+                            wait = _extract_retry_after(e, attempt) + random.uniform(0.3, 0.8)
+                            if wait >= 5.0:
+                                self.rate_limit_until = max(self.rate_limit_until, time.monotonic() + wait)
+                            await asyncio.sleep(wait)
+                            continue
+                        return
+                    except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+                        if attempt == 0:
+                            await asyncio.sleep(1.5)
+                            continue
+                        return
+
+                if not final_text or target_id not in self.global_slides:
                     return
 
-                if target_id not in self.global_slides:
-                    return
-
-                file_to_send = None
-                media_path = slide.get("media")
-                if media_path and os.path.exists(media_path):
-                    file_to_send = discord.File(media_path)
-
-                await self.safe_internal_reply(message, final_text, file=file_to_send)
+                await self.safe_internal_reply(message, final_text, media_path=slide.get("media"))
                 slide["last_bot_reply"] = time.monotonic()
         finally:
             self.slide_pending[ch_id] = max(0, self.slide_pending.get(ch_id, 1) - 1)
@@ -1194,7 +1313,7 @@ class DeluxeBot(commands.Bot):
                 )
             return
 
-        # 2. Multi-emoji ^autoreact
+        # 2. Multi-emoji ^autoreact (with universal auto-retry)
         react_map = self.active_reacts.get(message.channel.id)
         if react_map and message.author.id in react_map:
             emojis = list(react_map[message.author.id])
@@ -1202,10 +1321,7 @@ class DeluxeBot(commands.Bot):
             async def _react_multi(msg: discord.Message, emj_list: list[str]):
                 for emj in emj_list:
                     await asyncio.sleep(random.uniform(0.45, 0.85))
-                    try:
-                        await msg.add_reaction(emj)
-                    except discord.HTTPException:
-                        pass
+                    await self.safe_call(lambda e=emj: msg.add_reaction(e), retries=3)
 
             asyncio.create_task(_react_multi(message, emojis))
 
@@ -1380,12 +1496,9 @@ class DeluxeBot(commands.Bot):
 
             targets = {u.id for u in ctx.message.mentions if u.id != self.user.id}
             if not targets and ctx.message.reference:
-                try:
-                    ref = await ctx.channel.fetch_message(ctx.message.reference.message_id)
-                    if ref.author.id != self.user.id:
-                        targets.add(ref.author.id)
-                except discord.HTTPException:
-                    pass
+                ref = await self.safe_call(lambda: ctx.channel.fetch_message(ctx.message.reference.message_id), retries=2)
+                if ref and ref.author.id != self.user.id:
+                    targets.add(ref.author.id)
 
             if not targets:
                 return await self.flash_confirm(ctx.message, "ERROR", "Mention `@user` or reply to their message.")
@@ -1424,7 +1537,7 @@ class DeluxeBot(commands.Bot):
                 ctx.message, "ANIMATE ON", "Your latest message morphs across 9 sleek fonts every 2.0–2.5s."
             )
             if text:
-                await ctx.send(text)
+                await self.safe_call(lambda: ctx.send(text), retries=3)
 
         @self.command()
         async def unanimate(ctx):
@@ -1439,10 +1552,7 @@ class DeluxeBot(commands.Bot):
             styled_main = apply_font_preserving_specials(text, "bolditalic")
             styled_sub = to_small_caps(text)
             formatted = f"> ◈  {styled_main}  ◈\n> -# {styled_sub}"
-            try:
-                await ctx.message.edit(content=formatted)
-            except discord.HTTPException:
-                pass
+            await self.safe_call(lambda: ctx.message.edit(content=formatted), retries=3)
 
         @self.command()
         async def guard(ctx, mode: str = "symbol", preset: str = "sym"):
@@ -1523,9 +1633,8 @@ class DeluxeBot(commands.Bot):
             ch_id = int(digits)
             ch = self.get_channel(ch_id)
             if ch is None:
-                try:
-                    ch = await self.fetch_channel(ch_id)
-                except discord.HTTPException:
+                ch = await self.safe_call(lambda: self.fetch_channel(ch_id), retries=2)
+                if ch is None:
                     return await self.flash_confirm(ctx.message, "ERROR", "VC not found.")
 
             guild_id = ch.guild.id if hasattr(ch, "guild") and ch.guild else None
@@ -1550,21 +1659,19 @@ class DeluxeBot(commands.Bot):
         async def purge(ctx, amount: int = 10):
             """^purge <amount> — deletes your last messages/images in any Server, DM, or GC"""
             amount = max(1, min(amount, 200))
+            await self.safe_call(lambda: ctx.message.delete(), retries=2)
+            deleted = 0
             try:
-                await ctx.message.delete()
+                async for msg in ctx.channel.history(limit=None):
+                    if deleted >= amount:
+                        break
+                    if msg.author.id == self.user.id:
+                        res = await self.safe_call(lambda m=msg: m.delete(), retries=3)
+                        if res is not None:
+                            deleted += 1
+                        await asyncio.sleep(random.uniform(0.65, 1.05))
             except discord.HTTPException:
                 pass
-            deleted = 0
-            async for msg in ctx.channel.history(limit=None):
-                if deleted >= amount:
-                    break
-                if msg.author.id == self.user.id:
-                    try:
-                        await msg.delete()
-                        deleted += 1
-                        await asyncio.sleep(random.uniform(0.65, 1.05))
-                    except discord.HTTPException:
-                        await asyncio.sleep(2.5)
 
         @self.command(name="help")
         async def help_cmd(ctx):
@@ -1587,15 +1694,13 @@ class DeluxeBot(commands.Bot):
                 "> **^vc `<channel_id>`** / **^unvc** — 24/7 zero-bandwidth VC lock with Render restart auto-rejoin\n"
                 "> **^purge `<amount>`** — Delete your last messages/images in this server, DM, or GC"
             )
-            try:
-                await ctx.message.edit(content=panel)
+            edited = await self.safe_call(lambda: ctx.message.edit(content=panel), retries=3)
+            if edited is not None:
                 await asyncio.sleep(15.0)
-                await ctx.message.delete()
-            except discord.HTTPException:
-                pass
+                await self.safe_call(lambda: ctx.message.delete(), retries=2)
 
 
-# --- RENDER KEEP-ALIVE + LIVE DIAGNOSTICS + GLOBAL GC ---
+# --- RENDER KEEP-ALIVE + UNIVERSAL STARTUP AUTO-RETRY + GLOBAL GC ---
 async def health_check(_):
     return web.Response(
         text=(
@@ -1618,11 +1723,16 @@ async def run_bot(token: str):
         try:
             await bot.start(token)
             return
+        except discord.LoginFailure as e:
+            BOT_STATUS["last_error"] = f"LoginFailure: {str(e)[:120]}"
+            print(f"[!] Invalid token (not retrying): {e}", file=sys.stderr, flush=True)
+            return
         except discord.HTTPException as e:
-            if e.status == 429:
-                BOT_STATUS["last_error"] = f"429 shared IP block — retrying in {retry_delay}s"
+            if e.status == 429 or e.status >= 500:
+                wait = retry_delay if e.status == 429 else 20
+                BOT_STATUS["last_error"] = f"HTTP {e.status} — auto-retrying in {wait}s"
                 print(
-                    f"[429 RATE LIMIT] Render shared IP blocked. Retrying in {retry_delay}s...",
+                    f"[AUTO-RETRY] Startup HTTP {e.status}. Retrying in {wait}s...",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -1630,17 +1740,33 @@ async def run_bot(token: str):
                     await bot.close()
                 except Exception:
                     pass
-                await asyncio.sleep(retry_delay)
-                retry_delay = min(retry_delay + 45, 300)
+                await asyncio.sleep(wait)
+                if e.status == 429:
+                    retry_delay = min(retry_delay + 45, 300)
                 continue
             BOT_STATUS["last_error"] = f"HTTP {e.status}: {str(e)[:120]}"
             print(f"[!] Bot HTTP error: {e}", file=sys.stderr, flush=True)
             return
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
+            BOT_STATUS["last_error"] = f"Network error ({type(e).__name__}) — retrying in 20s"
+            print(f"[AUTO-RETRY] Network drop: {e}. Retrying in 20s...", file=sys.stderr, flush=True)
+            try:
+                await bot.close()
+            except Exception:
+                pass
+            await asyncio.sleep(20)
+            continue
         except Exception as e:
             BOT_STATUS["last_error"] = f"{type(e).__name__}: {str(e)[:160]}"
             print(f"[!] Bot start failed: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return
+            try:
+                await bot.close()
+            except Exception:
+                pass
+            await asyncio.sleep(30)
+            continue
+
 
 async def main():
     global http_session, sync_lock
@@ -1666,7 +1792,6 @@ async def main():
 
     asyncio.create_task(global_gc_loop())
     await asyncio.gather(*(run_bot(t) for t in tokens))
-    # Keeps HTTP diagnostic page reachable if all tokens fail
     await asyncio.sleep(3600)
 
 
