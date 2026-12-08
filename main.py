@@ -132,7 +132,7 @@ DOUBLE_STRUCK_EXCEPTIONS = {
     "P": "\u2119", "Q": "\u211A", "R": "\u211D", "Z": "\u2124",
 }
 
-# Heavy symbols-as-text font table (used by default in ^guard font — universal rendering, zero tofu, no 7 for t)
+# Heavy symbols-as-text font table (default for ^guard font — universal rendering, zero tofu, uses † for t)
 _SYMFONT_PAIRS = {
     "a": "@", "b": "β", "c": "¢", "d": "∂", "e": "€", "f": "ƒ", "g": "ɢ",
     "h": "ħ", "i": "¡", "j": "ĵ", "k": "κ", "l": "ℓ", "m": "м", "n": "η",
@@ -175,7 +175,7 @@ ANIMATE_FONT_CYCLE = (
 
 MIX_GUARD_FONTS = ("sym", "bold", "bolditalic", "smallcaps", "serif", "mono")
 
-# ^guard symbol shield map (no 7 for t -> uses †; covers vowels & key consonants)
+# ^guard symbol shield map (uses † for t instead of 7)
 GUARD_SYMBOL_MAP = {
     "a": "@", "c": "¢", "e": "3", "i": "1", "o": "0",
     "s": "$", "t": "†", "u": "*", "x": "×", "y": "¥",
@@ -236,17 +236,12 @@ def _insert_zw_breaks(word: str) -> str:
         return word + "\u200b"
     if len(word) <= 4:
         return word[0] + "\u200b" + word[1:]
-    # Longer words get breaks every 2 characters
     parts = [word[i : i + 2] for i in range(0, len(word), 2)]
     return "\u200b".join(parts)
 
 
 def guard_symbol_shield_all(text: str) -> str:
-    """
-    ^guard (Zero-Skip Symbol Shield):
-    Edits EVERY SINGLE message you send (even short words & numbers) using readable symbols
-    (@ 3 1 0 $ † * ¢ × ¥) + invisible zero-width breaks so report/automod filters cannot match words.
-    """
+    """^guard (Zero-Skip Symbol Shield): edits EVERY message using readable symbols + invisible breaks."""
     out_lines = []
     for line in text.split("\n"):
         new_tokens = []
@@ -254,21 +249,14 @@ def guard_symbol_shield_all(text: str) -> str:
             if not tok or SPECIAL_TOKEN_RE.match(tok):
                 new_tokens.append(tok)
                 continue
-
             swapped_chars = [GUARD_SYMBOL_MAP.get(ch.lower(), ch) for ch in tok]
-            joined = "".join(swapped_chars)
-            new_tokens.append(_insert_zw_breaks(joined))
+            new_tokens.append(_insert_zw_breaks("".join(swapped_chars)))
         out_lines.append(" ".join(new_tokens))
     return "\n".join(out_lines)
 
 
 def guard_heavy_symbol_font(text: str, preset: str = "sym") -> str:
-    """
-    ^guard font (Heavy Symbols-as-Text Font):
-    Default ('sym') converts EVERY letter and digit into heavy symbol glyphs
-    (@ β ¢ ∂ € ƒ ɢ ħ ¡ ĵ κ ℓ м η ø ρ φ я $ † µ √ ω × ¥ ζ) + invisible zero-width breaks.
-    Also supports optional presets (bold, bolditalic, smallcaps, mono, serif, mix, etc.).
-    """
+    """^guard font (Heavy Symbols-as-Text Font): converts EVERY letter & digit into heavy symbol glyphs."""
     chosen = random.choice(MIX_GUARD_FONTS) if preset == "mix" else preset
     table = FONT_TABLES.get(chosen, SYMFONT_TABLE)
 
@@ -279,7 +267,6 @@ def guard_heavy_symbol_font(text: str, preset: str = "sym") -> str:
             if not tok or SPECIAL_TOKEN_RE.match(tok):
                 new_tokens.append(tok)
                 continue
-
             styled = tok.translate(table)
             new_tokens.append(_insert_zw_breaks(styled))
         out_lines.append(" ".join(new_tokens))
@@ -310,7 +297,7 @@ def _symbolize_token_aislide(tok: str, max_swaps: int, font_table: dict[int, str
 
 
 def apply_font_preserving_specials(text: str, font_name: str, zw_on_risky: bool = False) -> str:
-    """Applies a clean Unicode font (letters + digits) while preserving mentions, links, emojis, and # headers."""
+    """Applies a clean Unicode font while preserving mentions, links, emojis, and # headers."""
     table = FONT_TABLES.get(font_name, FONT_TABLES["bold"])
     out_lines = []
     for line in text.split("\n"):
@@ -592,10 +579,13 @@ class DeluxeBot(commands.Bot):
             chunk_guilds_at_startup=False,  # Cuts ~80% Gateway bandwidth
             max_messages=40,                # Prevents RAM creep / OOM
         )
-        self.active_slides: dict[int, dict] = {}
-        self.slide_locks: dict[int, asyncio.Lock] = {}
-        self.slide_pending: dict[int, int] = {}
+        # GLOBAL cross-server slide registry (accumulates until ^unaislide):
+        # {user_id: {"name": str, "ping_enabled": bool, "media": str | None, "recent": list[str], "last_bot_reply": float}}
+        self.global_slides: dict[int, dict] = {}
+        self.slide_locks: dict[int, asyncio.Lock] = {}       # keyed by channel_id
+        self.slide_pending: dict[int, int] = {}              # keyed by channel_id
         self.slide_typing: dict[tuple[int, int], list[float]] = {}
+
         self.active_reacts: dict[int, dict[int, list[str]]] = {}
         self.vc_target: tuple[int | None, int] | None = None
         self._vc_loaded: bool = False
@@ -635,6 +625,16 @@ class DeluxeBot(commands.Bot):
 
     def _is_dm_or_gc(self, channel) -> bool:
         return isinstance(channel, (discord.DMChannel, discord.GroupChannel))
+
+    def _cleanup_unused_media(self, candidate_paths: set[str]):
+        """Deletes cached media files only if no remaining global target still uses them."""
+        still_used = {entry.get("media") for entry in self.global_slides.values() if entry.get("media")}
+        for path in candidate_paths:
+            if path and path not in still_used and os.path.exists(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
 
     # --- ZERO-ENV VC PERSISTENCE (PRIVATE DISCORD SELF-NOTE) ---
     async def save_vc_state(self, target: tuple[int | None, int] | None):
@@ -680,7 +680,7 @@ class DeluxeBot(commands.Bot):
         return None
 
     async def safe_internal_reply(self, message: discord.Message, content: str, file=None) -> discord.Message | None:
-        """Sends an automated reply without triggering ^guard or ^animate."""
+        """Sends an automated reply in ONE message without triggering ^guard or ^animate."""
         self.internal_outgoing[content] = self.internal_outgoing.get(content, 0) + 1
         try:
             return await message.reply(content=content, file=file, mention_author=False)
@@ -694,12 +694,25 @@ class DeluxeBot(commands.Bot):
             else:
                 self.internal_outgoing[content] = cnt
 
-    async def flash_confirm(self, msg: discord.Message, title: str, body: str, delay: float = 2.4):
-        """Forwarded card in DMs/GCs, clean quote panel (zero timeouts) in servers."""
+    async def flash_confirm(
+        self,
+        msg: discord.Message,
+        title: str,
+        body: str,
+        delay: float = 2.4,
+        strip_attachments: bool = False,
+    ):
+        """Single-message confirmation (never re-uploads media; strips attachment on media commands)."""
         prefix = "-# ↪ Forwarded\n" if self._is_dm_or_gc(msg.channel) else ""
         content = f"{prefix}> **◈ {to_small_caps(title)}**\n> {body}"
         try:
-            await msg.edit(content=content)
+            if strip_attachments and msg.attachments:
+                try:
+                    await msg.edit(content=content, attachments=[])
+                except (TypeError, discord.HTTPException):
+                    await msg.edit(content=content)
+            else:
+                await msg.edit(content=content)
             await asyncio.sleep(delay)
             await msg.delete()
         except discord.HTTPException:
@@ -727,10 +740,7 @@ class DeluxeBot(commands.Bot):
                 pass
 
     async def _run_font_morph_animation(self, msg: discord.Message, base_text: str, restore_text: str):
-        """
-        Keeps your exact message intact and morphs ALL words through 9 sleek fonts
-        every randomized 2.0-2.5s (rate-limit safe). Restores cleanly when stopped.
-        """
+        """Morphs your exact message through 9 sleek fonts every randomized 2.0-2.5s."""
         self.animate_current = (msg, restore_text)
         if not any(c.isalnum() for c in base_text):
             return
@@ -762,7 +772,6 @@ class DeluxeBot(commands.Bot):
 
     # --- GATEWAY EVENTS ---
     async def on_ready(self):
-        # 24/7 Red DND lock
         await self.change_presence(status=discord.Status.dnd)
 
         if not self._vc_loaded:
@@ -795,15 +804,13 @@ class DeluxeBot(commands.Bot):
                 await self.join_vc_raw(guild_id, target_ch_id)
 
     async def on_typing(self, channel, user, when):
-        """Records exact start time when a locked ^aislide target begins typing."""
-        slide = self.active_slides.get(channel.id)
-        if not slide or user.id not in slide["targets"]:
+        """Globally records exact typing start time for any locked ^aislide target in any server/DM/GC."""
+        if user.id not in self.global_slides:
             return
 
         key = (channel.id, user.id)
         now = time.monotonic()
         rec = self.slide_typing.get(key)
-        # Discord refreshes typing every ~10s; >12s gap means they stopped and started a fresh message
         if rec is None or (now - rec[1]) > 12.0:
             self.slide_typing[key] = [now, now]
         else:
@@ -847,18 +854,20 @@ class DeluxeBot(commands.Bot):
 
     @tasks.loop(minutes=5)
     async def keep_online_loop(self):
-        """Locks account red DND 24/7 and prunes stale agent cooldowns."""
+        """Locks account red DND 24/7 and prunes stale cooldown/typing caches."""
         if self.is_ready():
             await self.change_presence(status=discord.Status.dnd)
         now = time.time()
         for key in [k for k, ts in self.agent_cooldowns.items() if now - ts > 180]:
             self.agent_cooldowns.pop(key, None)
+        mono_now = time.monotonic()
+        for key in [k for k, rec in self.slide_typing.items() if mono_now - rec[1] > 60.0]:
+            self.slide_typing.pop(key, None)
 
-    # --- ZERO-SKIP GUARD ENGINE (^guard = FULL SYMBOL SHIELD | ^guard font = HEAVY SYMBOL-TEXT FONT) ---
+    # --- ZERO-SKIP GUARD ENGINE ---
     async def _handle_guard(self, message: discord.Message) -> tuple[bool, str]:
         text = message.content.strip()
 
-        # 1. Zero-download Vision scan on attached PNG/MP4
         if message.attachments:
             for att in message.attachments:
                 scan_url = get_scan_url(att)
@@ -872,7 +881,6 @@ class DeluxeBot(commands.Bot):
         if not text:
             return False, text
 
-        # 2. 0ms instant ban-risk auto-delete
         if INSTANT_BAN_REGEX.search(text):
             try:
                 await message.delete()
@@ -880,7 +888,6 @@ class DeluxeBot(commands.Bot):
                 pass
             return True, ""
 
-        # 3. 0ms zero-skip instant edit on EVERY single message
         current_text = text
         if self.guard_mode == "symbol":
             shielded = guard_symbol_shield_all(text)
@@ -894,7 +901,6 @@ class DeluxeBot(commands.Bot):
             except discord.HTTPException:
                 pass
 
-        # 4. Groq AI severe ban-risk check
         verdict, _, _ = await groq_request("guard", GUARD_TEXT_SYSTEM, text, max_tokens=10, temp=0.0)
         if verdict and verdict.upper().startswith("DELETE"):
             try:
@@ -942,21 +948,23 @@ class DeluxeBot(commands.Bot):
 
             await asyncio.sleep(random.uniform(0.6, 1.3))
 
-            async with message.channel.typing():
-                reply, _, err = await groq_chat_messages("agent", messages, max_tokens=130, temp=0.75)
-                if not reply:
-                    print(f"[AGENT ERROR] Groq failed: {err}")
-                    reply = (
-                        f"Yo {message.author.display_name}, I'm FORBID AI AGENT — "
-                        f"FORB1D is {self.agent_note} rn. Drop your message here and I'll pass it to him."
-                    )
+            try:
+                async with message.channel.typing():
+                    reply, _, err = await groq_chat_messages("agent", messages, max_tokens=130, temp=0.75)
+                    if not reply:
+                        print(f"[AGENT ERROR] Groq failed: {err}")
+                        reply = (
+                            f"Yo {message.author.display_name}, I'm FORBID AI AGENT — "
+                            f"FORB1D is {self.agent_note} rn. Drop your message here and I'll pass it to him."
+                        )
 
-                await asyncio.sleep(min(3.0, max(1.2, len(reply) * 0.025)))
+                    await asyncio.sleep(min(3.0, max(1.2, len(reply) * 0.025)))
+            except discord.HTTPException:
+                return
 
             status_sc = to_small_caps(self.agent_note)
             quoted_lines = "\n".join(f"> {line}" for line in reply.splitlines() if line.strip())
 
-            # Luxury forwarded card in DMs & GCs; sleek non-forwarded luxury card in servers (zero timeouts)
             if is_dm or is_gc:
                 final_reply = (
                     "-# ↪ Forwarded\n"
@@ -988,50 +996,84 @@ class DeluxeBot(commands.Bot):
                 if len(self.agent_contacts) > 20:
                     self.agent_contacts.pop(0)
 
-    # --- AISLIDE SHARED STARTER & WORKER ---
+    # --- GLOBAL AISLIDE STARTER & WORKER ---
     async def _start_aislide(self, ctx, ping_enabled: bool):
-        targets = {u.id for u in ctx.message.mentions if u.id != self.user.id}
-        if not targets:
-            cmd_name = "^aislideping" if ping_enabled else "^aislide"
-            return await self.flash_confirm(
-                ctx.message, "USAGE", f"`{cmd_name} @user1 @user2` (attach optional PNG/MP4)"
-            )
+        # Collect @mentions, raw 17-20 digit user IDs, or replied-to user
+        target_map: dict[int, str] = {}
+        for u in ctx.message.mentions:
+            if u.id != self.user.id:
+                target_map[u.id] = u.display_name
 
-        att = None
-        if ctx.message.attachments:
-            att = ctx.message.attachments[0]
-        elif ctx.message.reference:
+        # Remove mention tags before scanning raw IDs so we don't duplicate
+        no_mentions = re.sub(r"<@!?\d+>", "", ctx.message.content)
+        for raw_id in re.findall(r"\b\d{17,20}\b", no_mentions):
+            uid = int(raw_id)
+            if uid != self.user.id and uid not in target_map:
+                cached = self.get_user(uid)
+                target_map[uid] = cached.display_name if cached else str(uid)
+
+        att = ctx.message.attachments[0] if ctx.message.attachments else None
+        if ctx.message.reference:
             try:
                 ref = await ctx.channel.fetch_message(ctx.message.reference.message_id)
-                if ref.attachments:
+                if not target_map and ref.author.id != self.user.id:
+                    target_map[ref.author.id] = ref.author.display_name
+                if att is None and ref.attachments:
                     att = ref.attachments[0]
             except discord.HTTPException:
                 pass
 
+        if not target_map:
+            cmd_name = "^aislideping" if ping_enabled else "^aislide"
+            return await self.flash_confirm(
+                ctx.message, "USAGE", f"`{cmd_name} @user1 @user2` or User ID (attach optional PNG/MP4)"
+            )
+
+        # Save attached media ONCE (never re-uploaded for confirmation)
         media_path = None
         if att and att.size <= 8 * 1024 * 1024:
             ext = os.path.splitext(att.filename)[1] or ".png"
-            media_path = f"/tmp/dlx_media/{self.user.id}_{ctx.channel.id}{ext}"
+            media_path = f"/tmp/dlx_media/{self.user.id}_{int(time.time() * 1000)}{ext}"
             await att.save(media_path)
 
-        entry = self.active_slides.setdefault(
-            ctx.channel.id, {"targets": set(), "media": None, "recent": [], "ping_enabled": ping_enabled}
-        )
-        entry["targets"].update(targets)
-        entry["ping_enabled"] = ping_enabled
-        if media_path:
-            entry["media"] = media_path
+        # Accumulate globally without forgetting any previously locked users
+        old_replaced_media: set[str] = set()
+        for uid, uname in target_map.items():
+            existing = self.global_slides.get(uid)
+            if existing:
+                existing["name"] = uname
+                existing["ping_enabled"] = ping_enabled
+                if media_path:
+                    if existing.get("media"):
+                        old_replaced_media.add(existing["media"])
+                    existing["media"] = media_path
+            else:
+                self.global_slides[uid] = {
+                    "name": uname,
+                    "ping_enabled": ping_enabled,
+                    "media": media_path,
+                    "recent": [],
+                    "last_bot_reply": 0.0,
+                }
 
-        names = ", ".join(u.display_name for u in ctx.message.mentions if u.id != self.user.id)
-        mode = "MEDIA + PACK" if entry["media"] else "HINGLISH PACK"
+        if old_replaced_media:
+            self._cleanup_unused_media(old_replaced_media)
+
+        added_names = ", ".join(target_map.values())
+        total_locked = len(self.global_slides)
+        mode = "GLOBAL MEDIA + PACK" if media_path else "GLOBAL PACK"
         ping_tag = "PING ON (@everyone/@here)" if ping_enabled else "NO PING"
+
+        # Single text-only confirmation message (strips uploaded media from confirm)
         await self.flash_confirm(
             ctx.message,
             f"SLIDED • {mode}",
-            f"Locked on `{names}` ({len(entry['targets'])} active) | `{ping_tag}`",
+            f"Added `{added_names}` | Total locked globally: `{total_locked}` | `{ping_tag}`",
+            delay=2.4,
+            strip_attachments=True,
         )
 
-    async def _process_aislide_reply(self, message: discord.Message, slide: dict, opp_delay: float = 2.0):
+    async def _process_aislide_reply(self, message: discord.Message, target_id: int, opp_delay: float = 2.0):
         ch_id = message.channel.id
         if self.slide_pending.get(ch_id, 0) >= 12:
             return
@@ -1040,7 +1082,8 @@ class DeluxeBot(commands.Bot):
         lock = self.slide_locks.setdefault(ch_id, asyncio.Lock())
         try:
             async with lock:
-                if ch_id not in self.active_slides:
+                slide = self.global_slides.get(target_id)
+                if not slide:
                     return
 
                 raw = message.content.strip()
@@ -1073,40 +1116,48 @@ class DeluxeBot(commands.Bot):
                 )
 
                 start_t = time.monotonic()
-                # Short human reading pause (~15% of their time, capped at 1.2s) before typing starts
                 await asyncio.sleep(min(1.2, max(0.35, opp_delay * 0.15)))
 
-                async with message.channel.typing():
-                    roast, _, err = await groq_request(
-                        "roast", HINGLISH_PACK_SYSTEM, user_prompt, max_tokens=max_tok, temp=0.95
-                    )
-                    if not roast:
-                        print(f"[AISLIDE ERROR] Groq failed: {err}")
-                        return
+                try:
+                    async with message.channel.typing():
+                        roast, _, err = await groq_request(
+                            "roast", HINGLISH_PACK_SYSTEM, user_prompt, max_tokens=max_tok, temp=0.95
+                        )
+                        if not roast:
+                            print(f"[AISLIDE ERROR] Groq failed: {err}")
+                            return
 
-                    raw_roast = re.sub(r"^#{1,3}\s+", "", roast).strip().strip('"').strip("'")
-                    slide["recent"].append(raw_roast)
-                    if len(slide["recent"]) > 12:
-                        slide["recent"].pop(0)
+                        raw_roast = re.sub(r"^#{1,3}\s+", "", roast).strip().strip('"').strip("'")
+                        slide["recent"].append(raw_roast)
+                        if len(slide["recent"]) > 12:
+                            slide["recent"].pop(0)
 
-                    styled_roast = style_roast_text(raw_roast, force_caps=is_caps)
+                        styled_roast = style_roast_text(raw_roast, force_caps=is_caps)
 
-                    ping = ""
-                    if slide.get("ping_enabled") and random.random() < 0.35:
-                        ping = random.choice(["@everyone ", "@here "])
+                        ping = ""
+                        if slide.get("ping_enabled") and random.random() < 0.35:
+                            ping = random.choice(["@everyone ", "@here "])
 
-                    final_text = f"{header_prefix}{ping}{styled_roast}"
+                        final_text = f"{header_prefix}{ping}{styled_roast}"
 
-                    # Sleep only the exact time left so total turnaround matches opponent's time
-                    remaining = opp_delay - (time.monotonic() - start_t)
-                    if remaining > 0:
-                        await asyncio.sleep(remaining)
+                        # Match opponent's exact typing/turnaround time
+                        remaining = opp_delay - (time.monotonic() - start_t)
+                        if remaining > 0:
+                            await asyncio.sleep(remaining)
+                except discord.HTTPException:
+                    # Silently skip channels where account is muted/locked/no-access (fixes 403 50001)
+                    return
+
+                # Verify target wasn't removed by ^unaislide while typing
+                if target_id not in self.global_slides:
+                    return
 
                 file_to_send = None
                 media_path = slide.get("media")
                 if media_path and os.path.exists(media_path):
                     file_to_send = discord.File(media_path)
 
+                # Sends roast + media together in ONE single reply message
                 await self.safe_internal_reply(message, final_text, file=file_to_send)
                 slide["last_bot_reply"] = time.monotonic()
         finally:
@@ -1152,9 +1203,9 @@ class DeluxeBot(commands.Bot):
 
             asyncio.create_task(_react_multi(message, emojis))
 
-        # 3. ^aislide / ^aislideping (measures opponent's exact typing/reply time immediately)
-        slide = self.active_slides.get(message.channel.id)
-        if slide and message.author.id in slide["targets"]:
+        # 3. GLOBAL ^aislide / ^aislideping (works across ALL servers, channels, GCs & DMs)
+        slide = self.global_slides.get(message.author.id)
+        if slide:
             key = (message.channel.id, message.author.id)
             now = time.monotonic()
             rec = self.slide_typing.pop(key, None)
@@ -1162,14 +1213,12 @@ class DeluxeBot(commands.Bot):
             if rec and (now - rec[1]) <= 15.0:
                 opp_delay = now - rec[0]
             elif slide.get("last_bot_reply") and (now - slide["last_bot_reply"]) <= 20.0:
-                # Fallback if they copy-pasted without triggering typing
                 opp_delay = now - slide["last_bot_reply"]
             else:
                 opp_delay = max(1.4, len(message.content) * 0.05)
 
-            # Clamp between 1.2s and 15.0s so AFK gaps don't stall you
             opp_delay = max(1.2, min(opp_delay, 15.0))
-            asyncio.create_task(self._process_aislide_reply(message, slide, opp_delay))
+            asyncio.create_task(self._process_aislide_reply(message, message.author.id, opp_delay))
             return
 
         # 4. FORBID AI AGENT (^agent on)
@@ -1262,26 +1311,54 @@ class DeluxeBot(commands.Bot):
 
         @self.command()
         async def aislide(ctx):
-            """^aislide @u1 @u2 — Sleek-font + light-symbol Hinglish packer WITHOUT mass pings"""
+            """^aislide @u1 @u2 — Global Hinglish packer WITHOUT mass pings (keeps previous targets)"""
             await self._start_aislide(ctx, ping_enabled=False)
 
         @self.command()
         async def aislideping(ctx):
-            """^aislideping @u1 @u2 — Sleek-font + light-symbol Hinglish packer WITH occasional @everyone/@here"""
+            """^aislideping @u1 @u2 — Global Hinglish packer WITH occasional @everyone/@here (keeps previous targets)"""
             await self._start_aislide(ctx, ping_enabled=True)
 
         @self.command()
         async def unaislide(ctx):
-            """^unaislide — stops both ^aislide and ^aislideping and clears media"""
-            removed = self.active_slides.pop(ctx.channel.id, None)
-            self.slide_pending.pop(ctx.channel.id, None)
-            self.slide_typing = {k: v for k, v in self.slide_typing.items() if k[0] != ctx.channel.id}
-            if removed and removed.get("media") and os.path.exists(removed["media"]):
-                try:
-                    os.remove(removed["media"])
-                except OSError:
-                    pass
-            await self.flash_confirm(ctx.message, "UNSLIDED", "Target lock and media cleared.")
+            """^unaislide (clears ALL global targets) or ^unaislide @user (removes specific target)"""
+            if not self.global_slides:
+                return await self.flash_confirm(ctx.message, "UNSLIDED", "No active global targets.")
+
+            remove_ids: set[int] = {u.id for u in ctx.message.mentions if u.id != self.user.id}
+            no_mentions = re.sub(r"<@!?\d+>", "", ctx.message.content)
+            for raw_id in re.findall(r"\b\d{17,20}\b", no_mentions):
+                remove_ids.add(int(raw_id))
+
+            media_to_check: set[str] = set()
+            if remove_ids:
+                removed_names = []
+                for uid in remove_ids:
+                    removed = self.global_slides.pop(uid, None)
+                    if removed:
+                        removed_names.append(removed["name"])
+                        if removed.get("media"):
+                            media_to_check.add(removed["media"])
+                self.slide_typing = {k: v for k, v in self.slide_typing.items() if k[1] not in remove_ids}
+                self._cleanup_unused_media(media_to_check)
+                if not removed_names:
+                    return await self.flash_confirm(ctx.message, "UNSLIDED", "Mentioned user(s) weren't locked.")
+                return await self.flash_confirm(
+                    ctx.message,
+                    "TARGET REMOVED",
+                    f"Removed `{', '.join(removed_names)}` | Still locked: `{len(self.global_slides)}`",
+                )
+
+            # Clear all global targets
+            for entry in self.global_slides.values():
+                if entry.get("media"):
+                    media_to_check.add(entry["media"])
+            self.global_slides.clear()
+            self.slide_typing.clear()
+            self.slide_pending.clear()
+            self.slide_locks.clear()
+            self._cleanup_unused_media(media_to_check)
+            await self.flash_confirm(ctx.message, "UNSLIDED ALL", "All global targets and media cleared.")
 
         @self.command()
         async def autoreact(ctx, *args):
@@ -1494,9 +1571,9 @@ class DeluxeBot(commands.Bot):
                 f"{prefix}> **◈ ꜰᴏʀʙ1ᴅ ᴅᴇʟᴜxᴇ ᴘᴀɴᴇʟ (`^`)**\n"
                 "> ────────────────────\n"
                 "> **^agent on `[reason]`** / **^agent off** — FORBID AI AGENT (auto-replies in DMs, or on ping/reply in servers & GCs)\n"
-                "> **^aislide @u1 @u2** — Sleek-font + light-symbol Hinglish packer without mass pings (attach PNG/MP4 for media)\n"
-                "> **^aislideping @u1 @u2** — Sleek-font + light-symbol Hinglish packer with occasional `@everyone`/`@here`\n"
-                "> **^unaislide** — Stop aislide / aislideping & clear media\n"
+                "> **^aislide @u1 @u2** — Global cross-server Hinglish packer (keeps previous targets; attach optional PNG/MP4)\n"
+                "> **^aislideping @u1 @u2** — Same global packer with occasional `@everyone`/`@here`\n"
+                "> **^unaislide `[@user]`** — Clear all global targets (or pass `@user` to remove one)\n"
                 "> **^autoreact @u1 @u2 `<emoji1>` `<emoji2>`** / **^unautoreact** — Multi-emoji auto-react on targeted users\n"
                 "> **^animate** / **^unanimate** — Morphs your latest message across 9 sleek fonts every 2.0–2.5s\n"
                 "> **^aura `<text>`** — Luxury framed typographic display drop (mobile & PC)\n"
