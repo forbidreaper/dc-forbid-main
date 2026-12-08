@@ -70,13 +70,14 @@ HINGLISH_PACK_SYSTEM = (
     "1. Sound 100% like a real human teenager packing in Discord chat — zero robotic tone, zero politeness, no quotes, no hashtags.\n"
     "2. Never reuse boring AI cliches like 'bro really thought' or 'who let bro cook'. Every single line must feel completely new.\n"
     "3. Directly mock what the opponent just typed so it gets straight on their nerves.\n"
-    "4. Mix raw Indian street Hinglish slang (abe, chup kar, nikal, aukaat, rona band kar, shakal dekh, "
+    "4. Write clean, readable normal letters (do NOT spam @, $, *, 0, or gibberish symbols — styling is added automatically).\n"
+    "5. Mix natural Indian street Hinglish slang (abe, chup kar, nikal, aukaat, rona band kar, shakal dekh, "
     "dimag ghutno mein, bhai tu rehne de, nalla, chapri, bakwas, clown, 2g brain, airball, cope).\n"
-    "5. Follow the EXACT requested length and casing (ALL CAPS or lowercase). Output ONLY the roast line."
+    "6. Follow the EXACT requested length and casing (ALL CAPS or lowercase). Output ONLY the roast line."
 )
 
 AGENT_SYSTEM_TEMPLATE = (
-    "You are **FORBID AI AGENT**, the personal autonomous AI assistant speaking through FORB1D's (@forbidking) Discord account while he is away.\n"
+    "You are **FORBID AI AGENT**, the personal autonomous AI assistant speaking through FORB1D's (@forbidking) Discord account while he is busy.\n"
     "Context: Replying inside {where}. FORB1D's status: {note}.\n"
     "RULES:\n"
     "1. Clearly tell them you are FORBID AI AGENT and that FORB1D is busy right now (especially on your first reply to them).\n"
@@ -87,12 +88,10 @@ AGENT_SYSTEM_TEMPLATE = (
 )
 
 GUARD_TEXT_SYSTEM = (
-    "You are a fast Discord automod protection filter analyzing the user's own chat message.\n"
-    "Return ONLY ONE of these 3 exact outputs:\n"
-    "1. SAFE — if clean with no bad words, slurs, or ban risk.\n"
-    "2. DELETE — ONLY for severe account-termination risk (doxxing, CSAM, terrorism, self-harm/kys, explicit murder threats).\n"
-    "3. PROTECT:<rewritten_message> — if it has any profanity, abuse, slurs, or automod-risky English/Hinglish words "
-    "(even misspelled). Heavily mask ONLY those words using symbols/numbers (@, $, *, 0, 1, 3) and keep the rest unchanged."
+    "You are a strict Discord account ban-risk scanner analyzing the user's own chat message.\n"
+    "Return ONLY ONE word:\n"
+    "1. DELETE — ONLY if it contains extreme instant-ban violations (doxxing, CSAM, terrorism, self-harm/kys, explicit real-world murder threats).\n"
+    "2. SAFE — for everything else (normal chat, slang, arguments, profanity)."
 )
 
 GUARD_MEDIA_SYSTEM = (
@@ -102,12 +101,22 @@ GUARD_MEDIA_SYSTEM = (
 )
 
 
-# --- BUILT-IN SYMBOL DICTIONARY & INSTANT GUARD REGEX ---
-HEAVY_CHAR_MAP = {
-    "a": "@", "e": "3", "i": "1", "o": "0", "s": "$", "u": "*", "t": "7"
+# --- RARE LOOKALIKE HOMOGLYPH & SLEEK EDITED FONT ENGINE ---
+# Visually identical rare Unicode lookalikes (100% readable, breaks Discord ASCII filters)
+HOMOGLYPH_MAP = {
+    "a": "\u0430", "c": "\u0441", "e": "\u0435", "i": "\u0456", "j": "\u0458",
+    "o": "\u043e", "p": "\u0440", "s": "\u0455", "x": "\u0445", "y": "\u0443",
+    "A": "\u0410", "B": "\u0412", "C": "\u0421", "E": "\u0415", "H": "\u041d",
+    "I": "\u0406", "K": "\u041a", "M": "\u041c", "O": "\u041e", "P": "\u0420",
+    "S": "\u0405", "T": "\u0422", "X": "\u0425",
 }
 
-HEAVY_WORDS = {
+SMALL_CAPS_MAP = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡxʏᴢᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡxʏᴢ",
+)
+
+PROTECT_WORDS = {
     "fuck", "fucking", "fucker", "fucked", "bitch", "bitches", "shit", "shitty",
     "ass", "asshole", "dick", "cock", "pussy", "bastard", "slut", "whore", "cunt",
     "retard", "retarded", "idiot", "stupid", "dumb", "loser", "clown", "trash",
@@ -136,73 +145,129 @@ ROOT_BAD_REGEX = re.compile(
     re.IGNORECASE,
 )
 
+# Keeps Discord mentions, links, emojis, and markdown tokens untouched
+SPECIAL_TOKEN_RE = re.compile(
+    r"^(https?://|www\.|<@!?|<#|<a?:|@everyone$|@here$\vert{}#{1,3}$|```)",
+    re.IGNORECASE,
+)
 
-def obfuscate_word(word: str) -> str:
-    """Built-in o=0, a=@, e=3, i=1, s=$, u=*, t=7 + zero-width space break."""
-    if word.startswith(("@", "<@", "<#", "<:", "<a:", "#", "http")):
-        return word
 
-    chars = list(word)
+def to_small_caps(text: str) -> str:
+    return text.translate(SMALL_CAPS_MAP)
+
+
+def to_math_sans(text: str, bold: bool = False) -> str:
+    """Converts ASCII letters to sleek, 100% readable Math Sans-Serif (regular or bold)."""
+    up_base = 0x1D5D4 if bold else 0x1D5A0
+    lo_base = 0x1D5EE if bold else 0x1D5BA
     out = []
-    swapped = False
-    for idx, ch in enumerate(chars):
-        low = ch.lower()
-        if low in HEAVY_CHAR_MAP:
-            out.append(HEAVY_CHAR_MAP[low])
-            swapped = True
+    for ch in text:
+        o = ord(ch)
+        if 65 <= o <= 90:
+            out.append(chr(up_base + (o - 65)))
+        elif 97 <= o <= 122:
+            out.append(chr(lo_base + (o - 97)))
         else:
             out.append(ch)
-        if idx == 0 and len(chars) >= 3:
-            out.append("\u200b")
+    return "".join(out)
+
+
+def to_rare_homoglyph(word: str, insert_zw: bool = False) -> str:
+    """Replaces letters with rare visually-identical Unicode lookalikes + optional invisible break."""
+    out = []
+    changed = False
+    for ch in word:
+        rep = HOMOGLYPH_MAP.get(ch)
+        if rep:
+            out.append(rep)
+            changed = True
+        else:
+            out.append(ch)
 
     res = "".join(out)
-    if not swapped and len(res) >= 3:
-        res = res[0] + "\u200b*" + res[2:]
+    # If word had no homoglyph letters, stylize 1 letter with Math Sans so it still beats ASCII scans
+    if not changed and any(c.isalpha() for c in res):
+        chars = list(res)
+        for idx, ch in enumerate(chars):
+            if ch.isalpha():
+                chars[idx] = to_math_sans(ch, bold=False)
+                break
+        res = "".join(chars)
+
+    if insert_zw and len(res) >= 3:
+        res = res[:2] + "\u200b" + res[2:]
     return res
 
 
-def smart_mask_text(text: str, mask_all: bool = False) -> str:
-    tokens = text.split(" ")
-    out = []
-    for tok in tokens:
-        if tok.startswith(("@", "<@", "<#", "<:", "<a:", "http")):
-            out.append(tok)
-        elif mask_all or ROOT_BAD_REGEX.search(tok):
-            out.append(obfuscate_word(tok))
-        else:
-            out.append(tok)
-    return " ".join(out)
+def guard_shield_text(text: str, font_mode: bool = False) -> str:
+    """
+    Protects almost every message you send:
+    - font_mode=False (default ^guard): rare lookalike homoglyphs on normal words + sleek bold font
+      with zero-width break on risky/bad words (readable, clean, undetectable).
+    - font_mode=True (^guard font): sleek Math Sans-Serif edited font across the whole message.
+    """
+    lines = text.split("\n")
+    out_lines = []
+    for line in lines:
+        tokens = line.split(" ")
+        new_tokens = []
+        for tok in tokens:
+            if not tok or SPECIAL_TOKEN_RE.match(tok):
+                new_tokens.append(tok)
+                continue
+
+            clean = re.sub(r"[^a-zA-Z]", "", tok).lower()
+            is_risky = bool(clean in PROTECT_WORDS or ROOT_BAD_REGEX.search(tok))
+
+            if is_risky:
+                # Sleek bold edited font + invisible zero-width break inside risky words
+                styled = to_math_sans(tok, bold=True)
+                if len(styled) >= 3:
+                    styled = styled[:2] + "\u200b" + styled[2:]
+                new_tokens.append(styled)
+            elif font_mode:
+                new_tokens.append(to_math_sans(tok, bold=False))
+            else:
+                new_tokens.append(to_rare_homoglyph(tok, insert_zw=False))
+
+        out_lines.append(" ".join(new_tokens))
+    return "\n".join(out_lines)
 
 
-def heavy_symbolize(text: str, force_roast_mode: bool = False, force_caps: bool = False) -> str:
-    tokens = text.split(" ")
-    new_tokens = []
-    sym_count = 0
-
-    for tok in tokens:
-        clean = re.sub(r"[^a-zA-Z]", "", tok).lower()
-        if clean in HEAVY_WORDS or ROOT_BAD_REGEX.search(tok):
-            new_tokens.append(obfuscate_word(tok))
-            sym_count += 1
-        else:
-            new_tokens.append(tok)
-
-    if force_roast_mode and sym_count < 3:
-        candidates = [
-            i for i, t in enumerate(new_tokens)
-            if len(re.sub(r"[^a-zA-Z]", "", t)) >= 4
-            and "\u200b" not in t
-            and not t.startswith(("@", "<@", "<#", "#", "http"))
-        ]
-        random.shuffle(candidates)
-        for i in candidates[: max(3 - sym_count, 1)]:
-            new_tokens[i] = obfuscate_word(new_tokens[i])
-
-    result = " ".join(new_tokens)
+def style_roast_text(text: str, force_caps: bool = False) -> str:
+    """
+    Makes ^aislide roasts sleek, cool, 100% readable, and automod-proof:
+    - Crisp Math Sans-Serif edited font across the roast
+    - Bold Sans-Serif + invisible zero-width break on punch/trigger words
+    - Preserves @everyone / @here in pure lowercase ASCII so pings actually fire
+    """
     if force_caps:
-        result = result.upper()
-        result = result.replace("@EVERYONE", "@everyone").replace("@HERE", "@here")
-    return result
+        text = text.upper()
+
+    tokens = text.split(" ")
+    styled_tokens = []
+    for tok in tokens:
+        low = tok.lower()
+        if low in ("@everyone", "@here"):
+            styled_tokens.append(low)
+            continue
+        if not tok or SPECIAL_TOKEN_RE.match(tok):
+            styled_tokens.append(tok)
+            continue
+
+        clean = re.sub(r"[^a-zA-Z]", "", tok).lower()
+        is_punch = bool(clean in PROTECT_WORDS or ROOT_BAD_REGEX.search(tok))
+
+        if is_punch:
+            styled = to_math_sans(tok, bold=True)
+            if len(styled) >= 3:
+                styled = styled[:2] + "\u200b" + styled[2:]
+            styled_tokens.append(styled)
+        else:
+            # Clean readable Math Sans-Serif edited font (zero ASCII trigger match)
+            styled_tokens.append(to_math_sans(tok, bold=False))
+
+    return " ".join(styled_tokens)
 
 
 def format_ago(ts: float) -> str:
@@ -425,14 +490,13 @@ class DeluxeBot(commands.Bot):
             chunk_guilds_at_startup=False,  # Cuts ~80% Gateway bandwidth
             max_messages=40,                # Prevents RAM creep / OOM
         )
-        # Core feature states
         self.active_slides: dict[int, dict] = {}
         self.slide_locks: dict[int, asyncio.Lock] = {}
         self.slide_pending: dict[int, int] = {}
         self.active_reacts: dict[int, dict[int, str]] = {}
         self.vc_target: tuple[int | None, int] | None = None
         self._vc_loaded: bool = False
-        self.guard_mode: str = "off"  # "off", "smart", or "all"
+        self.guard_mode: str = "off"  # "off", "stealth", or "font"
 
         # Prevents ^guard / ^animate from hijacking messages sent by ^agent or ^aislide
         self.internal_outgoing: set[str] = set()
@@ -493,7 +557,6 @@ class DeluxeBot(commands.Bot):
             print(f"[VC PERSIST WARN] {e}")
 
     async def load_vc_state(self) -> tuple[int | None, int] | None:
-        """Reads saved VC lock from your private self-note on startup."""
         note = getattr(self.user, "note", None) or ""
         if not note:
             try:
@@ -518,13 +581,13 @@ class DeluxeBot(commands.Bot):
         except discord.HTTPException:
             return None
         finally:
-            await asyncio.sleep(0.15)
+            await asyncio.sleep(0.25)
             self.internal_outgoing.discard(content)
 
     async def flash_confirm(self, msg: discord.Message, title: str, body: str, delay: float = 2.2):
-        """Uses forwarded style in DMs/GCs and clean quote panel (zero timeouts) in servers."""
+        """Forwarded style in DMs/GCs, clean quote panel (zero timeouts) in servers."""
         prefix = "-# ↪ Forwarded\n" if self._is_dm_or_gc(msg.channel) else ""
-        content = f"{prefix}> **» {title}**\n> {body}"
+        content = f"{prefix}> **» {to_small_caps(title)}**\n> {body}"
         try:
             await msg.edit(content=content)
             await asyncio.sleep(delay)
@@ -599,7 +662,8 @@ class DeluxeBot(commands.Bot):
 
     # --- GATEWAY EVENTS ---
     async def on_ready(self):
-        await self.change_presence(status=discord.Status.online)
+        # 24/7 Red DND lock
+        await self.change_presence(status=discord.Status.dnd)
 
         if not self._vc_loaded:
             self._vc_loaded = True
@@ -614,9 +678,10 @@ class DeluxeBot(commands.Bot):
 
         if not self.keep_online_loop.is_running():
             self.keep_online_loop.start()
-        print(f"[+] 24/7 Online: {self.user} ({self.user.id})")
+        print(f"[+] 24/7 DND (Red) Online: {self.user} ({self.user.id})")
 
     async def on_resumed(self):
+        await self.change_presence(status=discord.Status.dnd)
         if self.vc_target:
             await self.join_vc_raw(*self.vc_target)
 
@@ -667,15 +732,22 @@ class DeluxeBot(commands.Bot):
 
     @tasks.loop(minutes=5)
     async def keep_online_loop(self):
-        """Locks account green Online 24/7 and prunes stale agent cooldowns."""
+        """Locks account red DND 24/7 and prunes stale agent cooldowns."""
         if self.is_ready():
-            await self.change_presence(status=discord.Status.online)
+            await self.change_presence(status=discord.Status.dnd)
         now = time.time()
         for key in [k for k, ts in self.agent_cooldowns.items() if now - ts > 180]:
             self.agent_cooldowns.pop(key, None)
 
-    # --- DUAL-LAYER GUARD ---
+    # --- STEALTH LOOKALIKE GUARD ---
     async def _handle_guard(self, message: discord.Message) -> tuple[bool, str]:
+        """
+        1. Zero-download Vision scan on attached PNG/MP4 (deletes if unsafe).
+        2. 0ms ban-risk regex delete.
+        3. 0ms edits almost EVERY message into rare lookalike homoglyphs / sleek font so it's
+           readable, cool, and undetectable by Discord automod.
+        4. Groq AI background check for severe ban-risk context.
+        """
         text = message.content.strip()
 
         if message.attachments:
@@ -698,33 +770,24 @@ class DeluxeBot(commands.Bot):
                 pass
             return True, ""
 
+        # Instant edit: protects almost every message with rare lookalike homoglyphs / edited font
         current_text = text
-        local_masked = smart_mask_text(text, mask_all=(self.guard_mode == "all"))
-        if local_masked != text:
+        shielded = guard_shield_text(text, font_mode=(self.guard_mode == "font"))
+        if shielded != text:
             try:
-                await message.edit(content=local_masked)
-                current_text = local_masked
+                await message.edit(content=shielded)
+                current_text = shielded
             except discord.HTTPException:
                 pass
 
-        verdict, _, _ = await groq_request("guard", GUARD_TEXT_SYSTEM, text, max_tokens=180, temp=0.1)
-        if verdict:
-            upper = verdict.upper()
-            if upper.startswith("DELETE"):
-                try:
-                    await message.delete()
-                except discord.HTTPException:
-                    pass
-                return True, ""
-            if upper.startswith("PROTECT:") and self.guard_mode == "smart":
-                ai_protected = verdict.split(":", 1)[1].strip()
-                final_protected = smart_mask_text(ai_protected, mask_all=False)
-                if final_protected and final_protected != current_text:
-                    try:
-                        await message.edit(content=final_protected)
-                        current_text = final_protected
-                    except discord.HTTPException:
-                        pass
+        # AI severe ban-risk check (deletes extreme ToS threats)
+        verdict, _, _ = await groq_request("guard", GUARD_TEXT_SYSTEM, text, max_tokens=10, temp=0.0)
+        if verdict and verdict.upper().startswith("DELETE"):
+            try:
+                await message.delete()
+            except discord.HTTPException:
+                pass
+            return True, ""
 
         return False, current_text
 
@@ -770,18 +833,24 @@ class DeluxeBot(commands.Bot):
                 if not reply:
                     print(f"[AGENT ERROR] Groq failed: {err}")
                     reply = (
-                        f"Yo {message.author.display_name}, I'm **FORBID AI AGENT** — "
+                        f"Yo {message.author.display_name}, I'm FORBID AI AGENT — "
                         f"FORB1D is {self.agent_note} rn. Drop your message here and I'll pass it to him."
                     )
 
                 await asyncio.sleep(min(3.0, max(1.2, len(reply) * 0.025)))
 
-            # Forwarded card style in DMs & GCs; clean normal text (no forward style) in servers
+            # Cool Forwarded card in DMs & GCs; sleek normal text (zero forward style) in servers
             if is_dm or is_gc:
                 quoted_lines = "\n".join(f"> {line}" for line in reply.splitlines() if line.strip())
-                final_reply = f"-# ↪ Forwarded\n> **FORBID AI AGENT**\n{quoted_lines}"
+                status_tag = to_small_caps(self.agent_note)
+                final_reply = (
+                    "-# ↪ Forwarded\n"
+                    "> **⚡ ꜰᴏʀʙɪᴅ ᴀɪ ᴀɢᴇɴᴛ** • `ᴀᴜᴛᴏ-ᴘɪʟᴏᴛ`\n"
+                    f"{quoted_lines}\n"
+                    f"> -# ꜱᴛᴀᴛᴜꜱ: {status_tag} • ʟᴏɢɢᴇᴅ ꜰᴏʀ ꜰᴏʀʙ1ᴅ"
+                )
             else:
-                final_reply = reply
+                final_reply = f"**⚡ ꜰᴏʀʙɪᴅ ᴀɪ ᴀɢᴇɴᴛ** — {reply}"
 
             sent = await self.safe_internal_reply(message, final_reply)
             if sent:
@@ -892,21 +961,22 @@ class DeluxeBot(commands.Bot):
                         print(f"[AISLIDE ERROR] Groq failed: {err}")
                         return
 
-                    roast = re.sub(r"^#{1,3}\s+", "", roast).strip().strip('"').strip("'")
-                    roast = heavy_symbolize(roast, force_roast_mode=True, force_caps=is_caps)
-
-                    slide["recent"].append(roast)
+                    raw_roast = re.sub(r"^#{1,3}\s+", "", roast).strip().strip('"').strip("'")
+                    # Store raw text in memory so Groq doesn't repeat itself
+                    slide["recent"].append(raw_roast)
                     if len(slide["recent"]) > 12:
                         slide["recent"].pop(0)
 
-                    # Only ^aislideping triggers occasional @everyone / @here pings
+                    # Crisp, readable Math Sans-Serif edited font + bold punch words (automod-proof)
+                    styled_roast = style_roast_text(raw_roast, force_caps=is_caps)
+
                     ping = ""
                     if slide.get("ping_enabled") and random.random() < 0.35:
                         ping = random.choice(["@everyone ", "@here "])
 
-                    final_text = f"{header_prefix}{ping}{roast}"
+                    final_text = f"{header_prefix}{ping}{styled_roast}"
 
-                    await asyncio.sleep(min(3.2, max(1.0, len(roast) * random.uniform(0.03, 0.048))))
+                    await asyncio.sleep(min(3.2, max(1.0, len(raw_roast) * random.uniform(0.03, 0.048))))
 
                 file_to_send = None
                 media_path = slide.get("media")
@@ -957,8 +1027,8 @@ class DeluxeBot(commands.Bot):
             return
 
         # 4. FORBID AI AGENT (^agent on)
-        #    - DM: replies to EVERY message (even without mention or reply)
-        #    - Server / GC: replies ONLY on mention, @forbidking/@username, or swipe-reply to your msg
+        #    - DM: replies to EVERY message automatically
+        #    - Server / GC: replies ONLY on mention, @forbidking/@username, or swipe-reply
         if self.agent_enabled and not message.author.bot:
             if isinstance(message.channel, discord.DMChannel):
                 asyncio.create_task(self._process_agent_reply(message))
@@ -969,7 +1039,6 @@ class DeluxeBot(commands.Bot):
             uname = (self.user.name or "").lower()
             is_text_ping = "@forbidking" in low_content or (bool(uname) and f"@{uname}" in low_content)
 
-            # Catches swipe-replies to ANY of your messages (even if ping toggle is OFF) at 0 extra HTTP cost
             is_swipe_reply = False
             if message.reference:
                 if message.reference.message_id in self.agent_msg_ids:
@@ -1019,7 +1088,7 @@ class DeluxeBot(commands.Bot):
                 return await self.flash_confirm(
                     ctx.message,
                     "FORBID AI AGENT • ON",
-                    f"Auto-chatting in DMs & on `@forbidking` pings/replies (`{self.agent_note}`).",
+                    f"Auto-pilot live in DMs & on `@forbidking` pings/replies (`{self.agent_note}`).",
                     delay=2.8,
                 )
 
@@ -1047,12 +1116,12 @@ class DeluxeBot(commands.Bot):
 
         @self.command()
         async def aislide(ctx):
-            """^aislide @u1 @u2 — Hinglish AI packer WITHOUT @everyone/@here pings"""
+            """^aislide @u1 @u2 — Readable sleek-font Hinglish packer WITHOUT mass pings"""
             await self._start_aislide(ctx, ping_enabled=False)
 
         @self.command()
         async def aislideping(ctx):
-            """^aislideping @u1 @u2 — Hinglish AI packer WITH occasional @everyone/@here pings"""
+            """^aislideping @u1 @u2 — Readable sleek-font Hinglish packer WITH occasional @everyone/@here"""
             await self._start_aislide(ctx, ping_enabled=True)
 
         @self.command()
@@ -1148,13 +1217,13 @@ class DeluxeBot(commands.Bot):
                 pass
 
         @self.command()
-        async def guard(ctx, mode: str = "smart"):
-            """^guard (auto-masks bad words + AI) | ^guard all (o=0 symbol mode on every message)"""
-            self.guard_mode = "all" if mode.lower() in ("all", "heavy", "full") else "smart"
+        async def guard(ctx, mode: str = "stealth"):
+            """^guard (rare lookalike homoglyphs on every msg) | ^guard font (full sleek edited font)"""
+            self.guard_mode = "font" if mode.lower() in ("font", "style", "sans", "all") else "stealth"
             desc = (
-                "Full `o=0` symbol dictionary + AI delete shield active."
-                if self.guard_mode == "all"
-                else "Instant bad-word `o=0` dictionary + AI text/media shield active."
+                "Every message auto-styled in sleek `𝖺𝖻𝖼` edited font + AI shield."
+                if self.guard_mode == "font"
+                else "Every message auto-shielded with rare lookalike symbols + bold safe-mask & AI guard."
             )
             await self.flash_confirm(ctx.message, f"GUARD ON ({self.guard_mode.upper()})", desc)
 
@@ -1247,16 +1316,16 @@ class DeluxeBot(commands.Bot):
             """^help — forwarded card in DMs/GCs, clean quote panel in servers"""
             prefix = "-# ↪ Forwarded\n" if self._is_dm_or_gc(ctx.channel) else ""
             panel = (
-                f"{prefix}> **» FORB1D DELUXE PANEL (`^`)**\n"
+                f"{prefix}> **» ꜰᴏʀʙ1ᴅ ᴅᴇʟᴜxᴇ ᴘᴀɴᴇʟ (`^`)**\n"
                 "> \n"
-                "> **^agent on `[reason]`** / **^agent off** — FORBID AI AGENT (auto-replies in DMs, or on ping/reply in servers & GCs)\n"
-                "> **^aislide @u1 @u2** — Hinglish AI packer without `@everyone`/`@here` (attach PNG/MP4 for media)\n"
-                "> **^aislideping @u1 @u2** — Hinglish AI packer with occasional `@everyone`/`@here` pings (attach PNG/MP4 for media)\n"
+                "> **^agent on `[reason]`** / **^agent off** — ⚡ FORBID AI AGENT (auto-replies in DMs, or on ping/reply in servers & GCs)\n"
+                "> **^aislide @u1 @u2** — Sleek-font readable Hinglish packer without mass pings (attach PNG/MP4 for media)\n"
+                "> **^aislideping @u1 @u2** — Sleek-font Hinglish packer with occasional `@everyone`/`@here` (attach PNG/MP4 for media)\n"
                 "> **^unaislide** — Stop aislide / aislideping & clear media\n"
                 "> **^autoreact `<emoji>` @u1 @u2** / **^unautoreact** — Auto-react to targeted users\n"
                 "> **^animate** / **^unanimate** — Cyber-decode animation on your latest message\n"
                 "> **^rgb `<text>`** — ANSI rainbow color-cycling text\n"
-                "> **^guard** / **^guard all** / **^unguard** — Instant `o=0` dictionary + AI text/media shield\n"
+                "> **^guard** / **^guard font** / **^unguard** — Auto-edits every msg with rare lookalikes or sleek font + AI ban shield\n"
                 "> **^snipe** / **^editsnipe** — Reveal last deleted or edited message in this chat\n"
                 "> **^vc `<channel_id>`** / **^unvc** — 24/7 zero-bandwidth VC lock with Render restart auto-rejoin\n"
                 "> **^purge `<amount>`** — Delete your last messages/images in this server, DM, or GC"
