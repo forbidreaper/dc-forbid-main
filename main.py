@@ -1612,14 +1612,35 @@ async def global_gc_loop():
 
 
 async def run_bot(token: str):
-    bot = DeluxeBot()
-    try:
-        await bot.start(token)
-    except Exception as e:
-        BOT_STATUS["last_error"] = f"{type(e).__name__}: {str(e)[:160]}"
-        print(f"[!] Bot start failed: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
-        traceback.print_exc(file=sys.stderr)
-
+    retry_delay = 45
+    while True:
+        bot = DeluxeBot()
+        try:
+            await bot.start(token)
+            return
+        except discord.HTTPException as e:
+            if e.status == 429:
+                BOT_STATUS["last_error"] = f"429 shared IP block — retrying in {retry_delay}s"
+                print(
+                    f"[429 RATE LIMIT] Render shared IP blocked. Retrying in {retry_delay}s...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                try:
+                    await bot.close()
+                except Exception:
+                    pass
+                await asyncio.sleep(retry_delay)
+                retry_delay = min(retry_delay + 45, 300)
+                continue
+            BOT_STATUS["last_error"] = f"HTTP {e.status}: {str(e)[:120]}"
+            print(f"[!] Bot HTTP error: {e}", file=sys.stderr, flush=True)
+            return
+        except Exception as e:
+            BOT_STATUS["last_error"] = f"{type(e).__name__}: {str(e)[:160]}"
+            print(f"[!] Bot start failed: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+            traceback.print_exc(file=sys.stderr)
+            return
 
 async def main():
     global http_session, sync_lock
