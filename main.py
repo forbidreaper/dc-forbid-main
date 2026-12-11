@@ -258,12 +258,12 @@ META_MUTATOR_SYSTEM = (
 )
 
 AGENT_SYSTEM_TEMPLATE = (
-    "You are FORBID AI AGENT, autonomous AI assistant replying through FORB1D's (@forbidking) Discord while he is busy ({where}; status: {note}).\n"
+    "You are FORBID AI AGENT, autonomous AI assistant replying on FORB1D's (@forbidking) Discord while he is busy ({where}; status: {note}).\n"
     "RULES:\n"
-    "1. Read what they actually wrote and give a fresh, direct, conversational reply in their language (English or casual Hinglish) — NEVER repeat your previous reply word-for-word.\n"
-    "2. On your first reply to them, mention you are FORBID AI AGENT and FORB1D is {note}, and you'll pass their message along.\n"
-    "3. If they spammed multiple short messages, calmly tell them to chill and drop everything in one clear message for FORB1D.\n"
-    "4. Keep replies short (1-3 punchy Discord sentences). Never share private info or agree to money/trades/links."
+    "1. Read their exact message and reply naturally like a smart, chill assistant in their language (English or casual Hinglish) — never repeat your previous message.\n"
+    "2. {intro_rule}\n"
+    "3. If they sent multiple rapid messages in a row, answer all of them cleanly in one reply.\n"
+    "4. Keep replies 1-3 short chat sentences. Never share private info or agree to money/trades/links."
 )
 
 GUARD_TEXT_SYSTEM = (
@@ -1031,6 +1031,7 @@ class DeluxeBot(commands.Bot):
         self.agent_history: dict[tuple[int, int], list[dict]] = {}
         self.agent_locks: dict[tuple[int, int], asyncio.Lock] = {}
         self.agent_burst_buf: dict[tuple[int, int], list[str]] = {}
+        self.agent_latest_msg: dict[tuple[int, int], discord.Message] = {}  # <-- ADD THIS
         self.agent_last_reply_ts: dict[tuple[int, int], float] = {}
         self.agent_spam_level: dict[tuple[int, int], int] = {}
         self.agent_last_fallback_ts: dict[tuple[int, int], float] = {}
@@ -1042,6 +1043,11 @@ class DeluxeBot(commands.Bot):
         self.edit_sniped_msgs: dict[int, dict] = {}
 
         self._register_commands()
+
+    async def process_commands(self, message: discord.Message):
+        if not self.user or message.author.id != self.user.id:
+            return
+        await super().process_commands(message)
 
     # --- TRACKED BACKGROUND TASK SPAWNER & CLEAN SHUTDOWN ---
     def _spawn(self, coro) -> asyncio.Task:
@@ -1524,7 +1530,7 @@ class DeluxeBot(commands.Bot):
         )
 
     async def on_command_error(self, ctx, error):
-        if isinstance(error, commands.CommandNotFound):
+        if isinstance(error, (commands.CommandNotFound, commands.CheckFailure)):
             return
         self.last_error = f"CMD {ctx.command}: {type(error).__name__}: {str(error)[:120]}"
         BOT_STATUS["last_error"] = self.last_error
@@ -1544,6 +1550,7 @@ class DeluxeBot(commands.Bot):
                 self.agent_spam_level.pop(key, None)
                 self.agent_last_fallback_ts.pop(key, None)
                 self.agent_burst_buf.pop(key, None)
+                self.agent_latest_msg.pop(key, None)  # <-- ADD THIS
             for key in [k for k, lk in self.agent_locks.items() if not lk.locked() and k not in self.agent_last_reply_ts]:
                 self.agent_locks.pop(key, None)
             for key in [k for k in self.agent_history if k not in self.agent_last_reply_ts and k not in self.agent_locks]:
@@ -1646,9 +1653,12 @@ class DeluxeBot(commands.Bot):
     async def _process_agent_reply(self, message: discord.Message):
         key = (message.channel.id, message.author.id)
         now = time.time()
+        is_dm = isinstance(message.channel, discord.DMChannel) or (
+            getattr(message.channel, "type", None) == discord.ChannelType.private
+        )
 
-        # Extract clean user text and buffer burst messages so spamming never causes reply-spam
-        clean_piece = message.content.strip()
+        # Clean message text & buffer burst messages so rapid typing merges cleanly
+        clean_piece = (message.content or "").strip()
         clean_piece = re.sub(rf"<@!?{self.user.id}>", "", clean_piece)
         clean_piece = re.sub(r"@forbidking\b", "", clean_piece, flags=re.IGNORECASE)
         if self.user.name:
@@ -1656,134 +1666,147 @@ class DeluxeBot(commands.Bot):
         clean_piece = clean_piece.strip() or "[pinged FORB1D or sent an attachment]"
 
         buf = self.agent_burst_buf.setdefault(key, [])
-        buf.append(clean_piece[:180])
-        if len(buf) > 6:
+        buf.append(clean_piece[:200])
+        if len(buf) > 8:
             buf.pop(0)
+        self.agent_latest_msg[key] = message
 
         lock = self.agent_locks.setdefault(key, asyncio.Lock())
-        # Already handling a reply for this user -> buffered above, skip spawning duplicate reply
+        # Already replying to this user -> buffered above; DM drain loop will answer it right after
         if lock.locked():
             return
 
-        # Escalating anti-spam cooldown: 10s -> 20s -> 40s -> 60s if someone spams repeatedly
+        # Cooldown applies ONLY in servers/GCs — DMs NEVER get silently dropped
         last_ts = self.agent_last_reply_ts.get(key, 0.0)
         spam_lvl = self.agent_spam_level.get(key, 0)
-        required_cd = min(10.0 * (2 ** spam_lvl), 60.0) if last_ts else 0.0
-        if last_ts and (now - last_ts) < required_cd:
-            return
+        if not is_dm and last_ts:
+            required_cd = min(8.0 * (2 ** spam_lvl), 45.0)
+            if (now - last_ts) < required_cd:
+                self.agent_burst_buf.pop(key, None)
+                return
 
         async with lock:
-            if not self.agent_enabled:
-                self.agent_burst_buf.pop(key, None)
-                return
+            turns = 0
+            while self.agent_enabled and self.agent_burst_buf.get(key) and turns < 6:
+                turns += 1
+                # Short 1.4s debounce merges multi-line bursts into one AI reply
+                await asyncio.sleep(1.4 if is_dm else random.uniform(1.8, 2.3))
+                if not self.agent_enabled:
+                    self.agent_burst_buf.pop(key, None)
+                    return
 
-            # 2.0-2.5s debounce: lets rapid spammers finish their burst and answers ALL of it in 1 AI reply
-            await asyncio.sleep(random.uniform(2.0, 2.5))
-            if not self.agent_enabled:
-                self.agent_burst_buf.pop(key, None)
-                return
-
-            burst_items = self.agent_burst_buf.pop(key, [clean_piece])
-            deduped = list(dict.fromkeys(burst_items))
-            user_text = " | ".join(deduped)[:380]
-            if len(burst_items) >= 3:
-                user_text = f"[User spammed {len(burst_items)} messages in a row]: {user_text}"
-
-            is_dm = isinstance(message.channel, discord.DMChannel)
-            is_gc = isinstance(message.channel, discord.GroupChannel)
-            if is_dm:
-                where = "DM"
-            elif is_gc:
-                where = "GC"
-            else:
-                where = f"#{getattr(message.channel, 'name', 'chat')}"
-
-            history = self.agent_history.get(key, [])
-            system_msg = AGENT_SYSTEM_TEMPLATE.format(where=where, note=self.agent_note)
-            messages = [{"role": "system", "content": system_msg}] + history[-4:] + [
-                {"role": "user", "content": f"{message.author.display_name}: {user_text}"}
-            ]
-
-            reply = None
-            used_fallback = False
-            for attempt in range(2):
-                await self.wait_rate_limit()
-                try:
-                    async with message.channel.typing():
-                        reply, _, err = await groq_chat_messages("agent", messages, max_tokens=160, temp=0.78)
-                        if not reply:
-                            print(f"[AGENT ERROR] Groq failed: {err}", flush=True)
-                            # Never spam the same fallback twice within 90s
-                            if (time.time() - self.agent_last_fallback_ts.get(key, 0.0)) < 90.0:
-                                return
-                            used_fallback = True
-                            reply = (
-                                f"Yo {message.author.display_name}, FORBID AI AGENT here — "
-                                f"FORB1D is {self.agent_note} right now. Drop everything in one message and I'll pass it to him."
-                            )
-                        await asyncio.sleep(min(2.6, max(0.9, len(reply) * 0.02)))
+                burst_items = self.agent_burst_buf.pop(key, [])
+                if not burst_items:
                     break
-                except discord.HTTPException as e:
-                    if e.status == 429 and attempt == 0:
-                        wait = _extract_retry_after(e, attempt) + random.uniform(0.3, 0.8)
-                        if wait >= 5.0:
-                            self.rate_limit_until = max(self.rate_limit_until, time.monotonic() + wait)
-                        await asyncio.sleep(wait)
-                        continue
-                    return
-                except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
-                    if attempt == 0:
-                        await asyncio.sleep(1.5)
-                        continue
-                    return
+                target_msg = self.agent_latest_msg.get(key, message)
 
-            if not reply or not self.agent_enabled:
-                return
+                deduped = list(dict.fromkeys(burst_items))
+                user_text = " | ".join(deduped)[:420]
+                if len(burst_items) >= 4:
+                    user_text = f"[User sent {len(burst_items)} rapid messages]: {user_text}"
 
-            status_sc = to_small_caps(self.agent_note)
-            quoted_lines = "\n".join(f"> {line}" for line in reply.splitlines() if line.strip())
+                is_gc = isinstance(target_msg.channel, discord.GroupChannel)
+                where = "DM" if is_dm else ("GC" if is_gc else f"#{getattr(target_msg.channel, 'name', 'chat')}")
 
-            if is_dm or is_gc:
-                final_reply = (
-                    "-# ↪ Forwarded\n"
-                    "> **◈ ꜰᴏʀʙɪᴅ ᴀɪ ᴀɢᴇɴᴛ**  `ᴀᴜᴛᴏ-ᴘɪʟᴏᴛ`\n"
-                    "> ────────────────────\n"
-                    f"{quoted_lines}\n"
-                    "> \n"
-                    f"> -# ꜱᴛᴀᴛᴜꜱ ▸ {status_sc}  •  ʟᴏɢɢᴇᴅ ꜰᴏʀ ꜰᴏʀʙ1ᴅ"
+                history = self.agent_history.get(key, [])
+                intro_rule = (
+                    f"This is your first reply to them — briefly introduce yourself as FORBID AI AGENT, "
+                    f"say FORB1D is {self.agent_note}, and answer what they asked."
+                    if not history
+                    else "You already introduced yourself earlier — reply directly to their new message like a real conversational AI without repeating the 'FORB1D is busy' intro unless they ask where he is."
                 )
-            else:
-                final_reply = (
-                    "> **◈ ꜰᴏʀʙɪᴅ ᴀɪ ᴀɢᴇɴᴛ**  `ᴀᴜᴛᴏ-ᴘɪʟᴏᴛ`\n"
-                    f"{quoted_lines}\n"
-                    f"> *ꜱᴛᴀᴛᴜꜱ ▸ {status_sc}  •  ʟᴏɢɢᴇᴅ ꜰᴏʀ ꜰᴏʀʙ1ᴅ*"
+                system_msg = AGENT_SYSTEM_TEMPLATE.format(
+                    where=where, note=self.agent_note, intro_rule=intro_rule
                 )
+                messages = [{"role": "system", "content": system_msg}] + history[-8:] + [
+                    {"role": "user", "content": f"{target_msg.author.display_name}: {user_text}"}
+                ]
 
-            sent = await self.safe_internal_reply(message, final_reply)
-            if sent:
-                self.agent_msg_ids.append(sent.id)
+                reply = None
+                used_fallback = False
+                for attempt in range(2):
+                    await self.wait_rate_limit()
+                    try:
+                        async with target_msg.channel.typing():
+                            reply, _, err = await groq_chat_messages("agent", messages, max_tokens=180, temp=0.80)
+                            if not reply:
+                                print(f"[AGENT ERROR] Groq failed: {err}", flush=True)
+                                if not is_dm and (time.time() - self.agent_last_fallback_ts.get(key, 0.0)) < 90.0:
+                                    return
+                                used_fallback = True
+                                reply = (
+                                    f"Got your message {target_msg.author.display_name} — "
+                                    f"FORB1D is {self.agent_note} right now, I'll pass this straight to him."
+                                )
+                            await asyncio.sleep(min(2.2, max(0.7, len(reply) * 0.018)))
+                        break
+                    except discord.HTTPException as e:
+                        if e.status == 429 and attempt == 0:
+                            wait = _extract_retry_after(e, attempt) + random.uniform(0.3, 0.8)
+                            if wait >= 5.0:
+                                self.rate_limit_until = max(self.rate_limit_until, time.monotonic() + wait)
+                            await asyncio.sleep(wait)
+                            continue
+                        return
+                    except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+                        if attempt == 0:
+                            await asyncio.sleep(1.5)
+                            continue
+                        return
 
-            done_ts = time.time()
-            gap = done_ts - last_ts if last_ts else 999.0
-            if gap < 30.0 or len(burst_items) >= 3:
-                self.agent_spam_level[key] = min(spam_lvl + 1, 3)
-            elif gap > 60.0:
-                self.agent_spam_level[key] = 0
-            self.agent_last_reply_ts[key] = done_ts
-            if used_fallback:
-                self.agent_last_fallback_ts[key] = done_ts
+                if not reply or not self.agent_enabled:
+                    return
 
-            updated = (history + [
-                {"role": "user", "content": f"{message.author.display_name}: {user_text[:250]}"},
-                {"role": "assistant", "content": reply[:250]},
-            ])[-4:]
-            self._store_capped(self.agent_history, key, updated, limit=20)
+                status_sc = to_small_caps(self.agent_note)
+                quoted_lines = "\n".join(f"> {line}" for line in reply.splitlines() if line.strip())
 
-            if message.author.display_name not in self.agent_contacts:
-                self.agent_contacts.append(message.author.display_name)
-                if len(self.agent_contacts) > 20:
-                    self.agent_contacts.pop(0)
+                if is_dm or is_gc:
+                    final_reply = (
+                        "-# ↪ Forwarded\n"
+                        "> **◈ ꜰᴏʀʙɪᴅ ᴀɪ ᴀɢᴇɴᴛ**  `ᴀᴜᴛᴏ-ᴘɪʟᴏᴛ`\n"
+                        "> ────────────────────\n"
+                        f"{quoted_lines}\n"
+                        "> \n"
+                        f"> -# ꜱᴛᴀᴛᴜꜱ ▸ {status_sc}  •  ʟᴏɢɢᴇᴅ ꜰᴏʀ ꜰᴏʀʙ1ᴅ"
+                    )
+                else:
+                    final_reply = (
+                        "> **◈ ꜰᴏʀʙɪᴅ ᴀɪ ᴀɢᴇɴᴛ**  `ᴀᴜᴛᴏ-ᴘɪʟᴏᴛ`\n"
+                        f"{quoted_lines}\n"
+                        f"> *ꜱᴛᴀᴛᴜꜱ ▸ {status_sc}  •  ʟᴏɢɢᴇᴅ ꜰᴏʀ ꜰᴏʀʙ1ᴅ*"
+                    )
 
+                sent = await self.safe_internal_reply(target_msg, final_reply)
+                if sent:
+                    self.agent_msg_ids.append(sent.id)
+
+                done_ts = time.time()
+                prev_ts = self.agent_last_reply_ts.get(key, 0.0)
+                if not is_dm:
+                    gap = done_ts - prev_ts if prev_ts else 999.0
+                    if gap < 25.0 or len(burst_items) >= 3:
+                        self.agent_spam_level[key] = min(self.agent_spam_level.get(key, 0) + 1, 3)
+                    elif gap > 60.0:
+                        self.agent_spam_level[key] = 0
+                self.agent_last_reply_ts[key] = done_ts
+                if used_fallback:
+                    self.agent_last_fallback_ts[key] = done_ts
+
+                updated = (history + [
+                    {"role": "user", "content": f"{target_msg.author.display_name}: {user_text[:250]}"},
+                    {"role": "assistant", "content": reply[:250]},
+                ])[-8:]
+                self._store_capped(self.agent_history, key, updated, limit=20)
+
+                if target_msg.author.display_name not in self.agent_contacts:
+                    self.agent_contacts.append(target_msg.author.display_name)
+                    if len(self.agent_contacts) > 20:
+                        self.agent_contacts.pop(0)
+
+                # In servers/GCs stop after 1 reply; in DMs loop back if they sent a new message mid-typing
+                if not is_dm:
+                    self.agent_burst_buf.pop(key, None)
+                    break
     # --- BACKGROUND GROQ META-MUTATOR (RACE-SAFE, FAST & QUOTA-LIGHT) ---
     async def _evolve_roast_persona(self, target_id: int, last_opp_msg: str, should_persist: bool = False):
         slide = self.global_slides.get(target_id)
@@ -2124,6 +2147,7 @@ class DeluxeBot(commands.Bot):
         finally:
             self.slide_pending[ch_id] = max(0, self.slide_pending.get(ch_id, 1) - 1)
 
+
     # --- MESSAGE ROUTER ---
     async def on_message(self, message: discord.Message):
         # 1. Your own messages (completely non-blocking)
@@ -2169,7 +2193,10 @@ class DeluxeBot(commands.Bot):
 
         # 4. FORBID AI AGENT (^agent on)
         if self.agent_enabled and not message.author.bot:
-            if isinstance(message.channel, discord.DMChannel):
+            if message.content.startswith("^"): return
+            if isinstance(message.channel, discord.DMChannel) or (
+                getattr(message.channel, "type", None) == discord.ChannelType.private
+            ):
                 self._spawn(self._process_agent_reply(message))
                 return
 
@@ -2195,6 +2222,10 @@ class DeluxeBot(commands.Bot):
 
     # --- COMMANDS ---
     def _register_commands(self):
+        @self.check
+        async def _only_self_can_run(ctx):
+            return self.user is not None and ctx.author.id == self.user.id
+            
         @self.command()
         async def testai(ctx):
             """Hidden command — syncs live Groq models & tests a roast reply"""
@@ -2228,6 +2259,7 @@ class DeluxeBot(commands.Bot):
                 self.agent_note = note.strip() or "busy right now"
                 self.agent_history.clear()
                 self.agent_burst_buf.clear()
+                self.agent_latest_msg.clear()  # <-- ADD THIS
                 self.agent_last_reply_ts.clear()
                 self.agent_spam_level.clear()
                 self.agent_last_fallback_ts.clear()
@@ -2246,6 +2278,7 @@ class DeluxeBot(commands.Bot):
                 self.agent_history.clear()
                 self.agent_locks.clear()
                 self.agent_burst_buf.clear()
+                self.agent_latest_msg.clear()  # <-- ADD THIS
                 self.agent_last_reply_ts.clear()
                 self.agent_spam_level.clear()
                 self.agent_last_fallback_ts.clear()
