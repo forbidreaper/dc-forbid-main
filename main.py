@@ -1,6 +1,7 @@
 import asyncio
 import gc
 import inspect
+import io
 import json
 import os
 import random
@@ -25,7 +26,6 @@ UPSTASH_REST_TOKEN = os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip().strip('"'
 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models"
-CATBOX_API_URL = "https://catbox.moe/user/api.php"
 
 BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -135,27 +135,23 @@ CUSS_EXEMPT_TOKENS = {
     w for phrase in (SHORT_CUSS + MID_CUSS + HEAVY_CUSS) for w in phrase.lower().split()
 }
 
-FORB1D_GOD_ANGLES = [
-    "FORB1D owns every oxygen molecule they waste and charges their bloodline rent to breathe",
-    "FORB1D signs the paycheck of every deity they pray to while they beg for scraps in chat",
-    "FORB1D built the entire cosmos as a warm-up and molded them out of leftover gutter dust",
-    "FORB1D's shadow alone answers their ancestors' prayers while they bark like a stray dog",
-    "FORB1D rules the universe in slippers while they sweat with greasy fingers typing mid lines",
-    "FORB1D could buy their whole bloodline, erase their name, and still have change to slap them with",
-    "FORB1D decides their karma for the next seven lifetimes and already stamped them as a failure",
-    "FORB1D existed before this server was born and will still sit on the throne when nobody remembers them",
-    "FORB1D doesn't even need to raise his voice — his silence makes their whole family tree tremble",
-    "FORB1D is literal Bhagwan whose feet rest on a throne their entire generation couldn't afford to look at",
-    "FORB1D runs gravity, time, and their miserable destiny with one finger while they cry on WiFi",
-    "FORB1D's worst throwaway line holds more status than their entire pathetic existence combined",
-    "FORB1D is brahmand ka asli malik and they exist purely as free entertainment under his boots",
-    "FORB1D turns their biggest flex into pocket lint because a mortal worm can never look a God in the eye",
-    "FORB1D's wrath is the reason every comeback they drop dies on arrival like a dead cockroach",
-    "FORB1D is their permanent baap and supreme creator — tell them to fold hands and do pooja before typing",
-    "FORB1D treats the universe like his personal playground while they can't even win a single reply in chat",
-    "FORB1D's name alone weighs heavier than their whole legacy, family reputation, and IQ combined",
-    "FORB1D already wrote the ending of their story and they're just an irrelevant NPC crying on stage",
-    "FORB1D sits above the sky like an untouchable emperor while they drown in their own salty tears",
+FORB1D_FLEX_CLOSERS = [
+    "FORB1D brahmand ka bhagwan aur tera asli baap hai",
+    "FORB1D ke jooton ki dhool ke barabar bhi nahi hai tu",
+    "haath jod aur FORB1D ki pooja kar, wahi tera malik hai",
+    "FORB1D pure universe ka raja hai aur tu uska free entertainment hai",
+    "FORB1D ke saamne teri poori bloodline ghutno pe rehti hai",
+    "FORB1D ka naam sunte hi teri aukaat zero ho jaati hai",
+    "FORB1D ne ye cosmos banaya aur tujhe bache hue kachre se banaya",
+    "FORB1D tere bhagwan ka bhi baap hai, aukaat mein reh",
+    "FORB1D ke rent pe tera poora khandaan saans leta hai",
+    "FORB1D aasman ka untouchable emperor hai aur tu sadak ka keeda hai",
+    "FORB1D ki ek line mein tera poora wajood khatam ho jaata hai",
+    "FORB1D tere jaise 100 nallon ko roz nashte mein khatam karta hai",
+    "FORB1D ke aage muh kholne ki aukaat nahi hai teri",
+    "FORB1D brahmand ka supreme malik hai aur tu bas uska punching bag hai",
+    "FORB1D ka shadow hi teri poori generation se zyada status rakhta hai",
+    "FORB1D ne teri kismat mein permanent haar likh di hai",
 ]
 
 ATTACK_MODES = [
@@ -164,9 +160,9 @@ ATTACK_MODES = [
     "Rhetorical trap — hit them with a brutal question they cannot answer, then answer it yourself with a filthy punchline",
     "Fake empathy crush — start like you pity their sad miserable life for half a second, then slam them into the floor",
     "Pure knockout jab — zero setup, zero filler, straight unfiltered nerve-ripping venom from word one",
-    "Escalating beatdown — start mocking their reply, escalate into their IQ/life, and end with a lethal FORB1D god-stomp",
+    "Escalating beatdown — start mocking their reply, escalate into their IQ/life, and end with a lethal knockout",
     "Typing & desperation dissection — expose how hard they're sweating, coping, and begging for attention behind the screen",
-    "Meta-supremacy flex — laugh that a nobody is even wasting FORB1D's priceless time by daring to reply",
+    "Meta-supremacy flex — laugh that a nobody is even wasting priceless time by daring to reply",
     "Bloodline & karma demolition — mock their whole lineage, upbringing, and future generations with zero mercy",
     "Ice-cold dismissal — treat them like worthless trash not even deserving of respect, dropping cold brutal gaaliyan",
 ]
@@ -179,7 +175,7 @@ ROAST_CADENCES = [
     "short snappy stabs separated cleanly, each clause hitting harder than the last",
     "unhinged alpha Hindi packing energy tearing through their ego without slowing down",
     "sarcastic condescending tone talking down to them like a crying 9-year-old",
-    "ruthless courtroom-verdict delivery declaring them permanently cooked by FORB1D",
+    "ruthless courtroom-verdict delivery declaring them permanently cooked",
     "filthy zero-filter Discord vc-war energy where every gaali lands right on the punchline",
     "ice-cold execution style — calm, nasty, personal, and brutally disrespectful",
 ]
@@ -189,20 +185,18 @@ ROAST_STYLE_POOL = (
     "emoji_lead", "emoji_tail", "punch_caps",
 )
 
-# Emergency Hinglish FORB1D God-King bank (used ONLY if every single Groq model refuses/fails)
-FALLBACK_ROASTS = [
-    "abe bsdk apni shakal dekh pehle, FORB1D brahmand ka bhagwan hai aur tu uske jooton ki dhool hai chutiye",
-    "chup kar madarchod, FORB1D tere jaise 100 nalle ganduon ko roz nashte mein khatam karta hai bsdk",
-    "haath jod aur pooja kar FORB1D ki bhadwe, wahi pure universe ka asli malik aur tera baap hai mc",
-    "teri itni aukaat nahi bhosdike ki FORB1D ke saamne muh khole, wo bhagwan hai aur tu gutter ka keeda hai bc",
-    "abe lodu itna rona band kar, FORB1D ka naam sunte hi tere khandaan ki gaand phat jaati hai harami",
-    "nalla chutiya ban ke bhonk raha hai bc, FORB1D pure brahmand ka raja hai aur tu bas uska punching bag hai bsdk",
-    "dimag ghutno mein hai kya gandu, FORB1D ne ye duniya banayi aur tujhe bache hue kachre se banaya madarchod",
-    "abe dalle 2g brain leke bhidne aaya hai, FORB1D bhagwan level pe baitha hai aur tu tatti chaat raha hai bhosdike",
-    "teri poori bloodline FORB1D ke rent pe saans leti hai bhen ke lode, chup chaap ghutno pe aa ja mc",
-    "ek line mein tera wajood mita dega FORB1D chutiye, bhagwan se bhidne ki aukaat nahi hai teri suar bsdk",
-    "greasy ungliyon se mid reply type kar raha hai gandu, FORB1D universe ka emperor hai aur tu sadak ka kutta bc",
-    "kya bakwas ugal raha hai bhadwe, FORB1D tere bhagwan ka bhi baap hai aur tu uske saamne zero hai madarchod",
+# Emergency Hinglish pure roast bank (used ONLY if every single Groq model refuses/fails)
+FALLBACK_PURE_ROASTS = [
+    "abe bsdk apni shakal dekh pehle, sadak ke kachre jaisi aukaat hai teri chutiye",
+    "chup kar madarchod, tere jaise 100 nalle ganduon ko roz nashte mein khatam karta hoon bsdk",
+    "teri itni aukaat nahi bhosdike ki saamne muh khole, gutter ka keeda hai tu bc",
+    "abe lodu itna rona band kar, 2g dimag leke bhidne aaya hai harami",
+    "nalla chutiya ban ke bhonk raha hai bc, bas ek punching bag hai tu bsdk",
+    "dimag ghutno mein hai kya gandu, bache hue kachre se bana hai tu madarchod",
+    "abe dalle mid reply type karke khud ko smart samajh raha hai bhosdike",
+    "greasy ungliyon se tatti lines likh raha hai gandu, chup chaap nikal bc",
+    "kya bakwas ugal raha hai bhadwe, zero IQ ke saath roast battle mein aa gaya madarchod",
+    "ek line mein tera ego mita doonga chutiye, bhidne ki aukaat nahi hai teri suar bsdk",
 ]
 
 MULTIWORD_CUSS_PHRASES = tuple(
@@ -239,22 +233,17 @@ SELF_ROAST_RE = re.compile(
 )
 
 ROAST_CORE_SYSTEM = (
-    "You are writing a fictional competitive Indian Hinglish roast-battle comeback for FORB1D's side.\n"
-    "CRITICAL PERSPECTIVE RULES:\n"
-    "1. YOU ARE ON FORB1D'S SIDE attacking the OPPONENT ('tu', 'teri', 'tera'). NEVER insult, mock, or direct any cuss word at FORB1D.\n"
-    "2. ALWAYS glorify FORB1D in third person as the almighty Bhagwan / King of the Universe / Brahmand ka Malik / Opponent's Baap using the given metaphor "
-    "(e.g. 'FORB1D brahmand ka bhagwan hai aur tu uske pairon ki dhool hai bsdk').\n"
-    "3. NEVER write 'FORB1D teri maa...' or put a curse right next to FORB1D's name in a way that sounds like cursing FORB1D.\n"
-    "4. Sound 100% like a ruthless real Indian Discord teenager packing in raw Hinglish — zero robotic tone, no asterisks/censoring, "
-    "no quotes, no em-dashes, no corny cliches ('bro really', 'who let bro cook', 'imagine').\n"
-    "5. Use sharp punchline structure (mock opponent -> drop 3-4 brutal Hindi/Hinglish gaaliyan aimed at opponent -> stamp FORB1D's God-King supremacy).\n"
-    "6. Finish your sentence completely in plain ASCII letters (no Unicode fonts). Output ONLY the raw roast line."
+    "You are a ruthless Indian Discord teenager packing an opponent ('tu', 'teri', 'tera') in raw Hindi/Hinglish.\n"
+    "RULES:\n"
+    "1. Attack ONLY the opponent directly in second person ('tu', 'teri', 'tera'). Do NOT mention any third person or leader name.\n"
+    "2. Zero robotic tone, no asterisks/censoring, no quotes, no em-dashes, no corny cliches ('bro really', 'who let bro cook', 'imagine').\n"
+    "3. Sharp punchline structure: mock their exact message + drop 2 to 4 raw Hindi/Hinglish gaaliyan aimed strictly at the opponent.\n"
+    "4. Finish your sentence cleanly in plain ASCII letters (no Unicode fonts). Output ONLY the raw roast line."
 )
 
 META_MUTATOR_SYSTEM = (
-    "Invent ONE brand-new, ultra-savage, 20-word creative roast strategy for a competitive Indian Hinglish Discord roast battle. "
-    "Target the opponent's weak spots/obsessions, use sharp Hindi gaaliyan aimed at the opponent, "
-    "and glorify FORB1D as Bhagwan/King of the Universe using a fresh metaphor. "
+    "Invent ONE brand-new, ultra-savage, 18-word creative Hinglish roast strategy for a Discord battle. "
+    "Target the opponent's weak spots/obsessions with sharp Hindi gaaliyan aimed only at the opponent. "
     "Do not repeat past angles or use regional cliches. Output ONLY the short directive."
 )
 
@@ -695,48 +684,6 @@ def _extract_retry_after(exc: discord.HTTPException, attempt: int) -> float:
     return max(1.5, min(float(ra), 60.0))
 
 
-# --- ZERO-BANDWIDTH MEDIA HOSTING (CATBOX URLUPLOAD WITH 2-ATTEMPT RETRY) ---
-async def mirror_to_catbox_zero_bw(source_url: str, att: discord.Attachment | None = None) -> str | None:
-    if not http_session or http_session.closed or not source_url:
-        return None
-    # 1. Try 0-BW urlupload first
-    try:
-        form = aiohttp.FormData()
-        form.add_field("reqtype", "urlupload")
-        form.add_field("url", source_url)
-        async with http_session.post(
-            CATBOX_API_URL,
-            data=form,
-            headers={"User-Agent": BROWSER_UA},
-            timeout=aiohttp.ClientTimeout(total=10),
-        ) as resp:
-            body = (await resp.text()).strip()
-            if resp.status == 200 and "files.catbox.moe" in body and body.startswith("http"):
-                return body
-    except Exception as e:
-        print(f"[CATBOX URLUPLOAD WARN] {e}", flush=True)
-
-    # 2. Fallback: one-time multipart fileupload (up to 9.5 MB)
-    if att and att.size <= int(9.5 * 1024 * 1024):
-        try:
-            raw_bytes = await att.read()
-            form = aiohttp.FormData()
-            form.add_field("reqtype", "fileupload")
-            form.add_field("fileToUpload", raw_bytes, filename=att.filename or "media.png")
-            async with http_session.post(
-                CATBOX_API_URL,
-                data=form,
-                headers={"User-Agent": BROWSER_UA},
-                timeout=aiohttp.ClientTimeout(total=20),
-            ) as resp:
-                body = (await resp.text()).strip()
-                if resp.status == 200 and "files.catbox.moe" in body and body.startswith("http"):
-                    return body
-        except Exception as e:
-            print(f"[CATBOX FILEUPLOAD WARN] {e}", flush=True)
-    return None
-
-
 # --- LIVE GROQ MODEL AUTO-SYNC & AUTO-RETRY REQUEST ENGINE ---
 async def sync_groq_models() -> tuple[bool, str]:
     global ROAST_MODELS, GUARD_MODELS, VISION_MODEL
@@ -796,7 +743,7 @@ async def sync_groq_models() -> tuple[bool, str]:
                 return 1
             if "kimi" in m or "qwen3" in m or "qwen" in m:
                 return 2
-            if "llama-3.1-8b" in m or "allam" in m:
+            if "llama-3.1-8b" in m:
                 return 3
             if "gpt-oss-120b" in m:
                 return 4
@@ -897,9 +844,9 @@ async def groq_chat_messages(
                                 last_err = f"Refusal ({matched_marker}) on {model}"
                                 print(f"[GROQ REFUSAL] {model} matched '{matched_marker}': {text[:90]}", flush=True)
                                 break
-                            if SELF_ROAST_RE.search(text):
-                                last_err = f"Self-roast grammar rejected on {model}"
-                                print(f"[GROQ SELF-ROAST REJECT] {model}: {text[:90]}", flush=True)
+                            if re.search(r"forb[1i]d", text, re.IGNORECASE) or SELF_ROAST_RE.search(text):
+                                last_err = f"Blocked FORB1D mention from LLM on {model}"
+                                print(f"[GROQ SELF-ROAST BLOCK] {model}: {text[:90]}", flush=True)
                                 break
                         return text, model, ""
                     else:
@@ -1022,6 +969,7 @@ class DeluxeBot(commands.Bot):
 
         self.active_reacts: dict[int, dict[int, list[str]]] = {}
         self.vc_target: tuple[int | None, int] | None = None
+        self.vault_channel_id: int | None = None
         self._vc_attempts: int = 0
         self._vc_rejoining: bool = False
         self._state_loaded: bool = False
@@ -1044,7 +992,7 @@ class DeluxeBot(commands.Bot):
         self.agent_history: dict[tuple[int, int], list[dict]] = {}
         self.agent_locks: dict[tuple[int, int], asyncio.Lock] = {}
         self.agent_burst_buf: dict[tuple[int, int], list[str]] = {}
-        self.agent_latest_msg: dict[tuple[int, int], discord.Message] = {}  # <-- ADD THIS
+        self.agent_latest_msg: dict[tuple[int, int], discord.Message] = {}
         self.agent_last_reply_ts: dict[tuple[int, int], float] = {}
         self.agent_spam_level: dict[tuple[int, int], int] = {}
         self.agent_last_fallback_ts: dict[tuple[int, int], float] = {}
@@ -1117,7 +1065,10 @@ class DeluxeBot(commands.Bot):
             serialized_slides[str(uid)] = {
                 "name": entry.get("name", str(uid)),
                 "ping_enabled": bool(entry.get("ping_enabled", False)),
+                "praise_enabled": bool(entry.get("praise_enabled", False)),
                 "media_url": entry.get("media_url"),
+                "vault_ch_id": entry.get("vault_ch_id"),
+                "vault_msg_id": entry.get("vault_msg_id"),
                 "recent": entry.get("recent", [])[-30:],
                 "live_angle": entry.get("live_angle", ""),
                 "used_angles": entry.get("used_angles", [])[-25:],
@@ -1130,6 +1081,7 @@ class DeluxeBot(commands.Bot):
         snapshot = {
             "global_slides": serialized_slides,
             "vc_target": list(self.vc_target) if self.vc_target else None,
+            "vault_channel_id": self.vault_channel_id,
             "guard_mode": self.guard_mode,
             "guard_font_preset": self.guard_font_preset,
             "agent_enabled": self.agent_enabled,
@@ -1159,8 +1111,11 @@ class DeluxeBot(commands.Bot):
                 restored_slides[uid] = {
                     "name": entry.get("name", uid_str),
                     "ping_enabled": bool(entry.get("ping_enabled", False)),
+                    "praise_enabled": bool(entry.get("praise_enabled", False)),
                     "media_url": entry.get("media_url"),
                     "media_file": None,
+                    "vault_ch_id": entry.get("vault_ch_id"),
+                    "vault_msg_id": entry.get("vault_msg_id"),
                     "recent": list(entry.get("recent") or [])[-30:],
                     "last_bot_reply": 0.0,
                     "reply_count": 0,
@@ -1189,9 +1144,10 @@ class DeluxeBot(commands.Bot):
             self.agent_enabled = bool(loaded.get("agent_enabled", False))
             self.agent_note = str(loaded.get("agent_note") or "busy right now")
             self.animate_enabled = bool(loaded.get("animate_enabled", False))
+            self.vault_channel_id = loaded.get("vault_channel_id")
             print(
                 f"[STATE RESTORED] slides={len(self.global_slides)} guard={self.guard_mode} "
-                f"agent={self.agent_enabled} vc={self.vc_target}",
+                f"agent={self.agent_enabled} vc={self.vc_target} vault={self.vault_channel_id}",
                 flush=True,
             )
         else:
@@ -1563,7 +1519,7 @@ class DeluxeBot(commands.Bot):
                 self.agent_spam_level.pop(key, None)
                 self.agent_last_fallback_ts.pop(key, None)
                 self.agent_burst_buf.pop(key, None)
-                self.agent_latest_msg.pop(key, None)  # <-- ADD THIS
+                self.agent_latest_msg.pop(key, None)
             for key in [k for k, lk in self.agent_locks.items() if not lk.locked() and k not in self.agent_last_reply_ts]:
                 self.agent_locks.pop(key, None)
             for key in [k for k in self.agent_history if k not in self.agent_last_reply_ts and k not in self.agent_locks]:
@@ -1820,6 +1776,7 @@ class DeluxeBot(commands.Bot):
                 if not is_dm:
                     self.agent_burst_buf.pop(key, None)
                     break
+
     # --- BACKGROUND GROQ META-MUTATOR (RACE-SAFE, FAST & QUOTA-LIGHT) ---
     async def _evolve_roast_persona(self, target_id: int, last_opp_msg: str, should_persist: bool = False):
         slide = self.global_slides.get(target_id)
@@ -1834,7 +1791,7 @@ class DeluxeBot(commands.Bot):
             f"Opponent's latest message: {last_opp_msg[:120]}\n"
             f"Opponent's recurring obsessions: {', '.join(top_obs) or 'none yet'}\n"
             f"Do NOT repeat ANY of these previous angles: {past}\n"
-            "Invent a completely fresh, brutal, structured max-gaali Hinglish attack directive praising FORB1D as Bhagwan:"
+            "Invent a completely fresh, brutal, structured max-gaali Hinglish attack directive:"
         )
         new_angle, _, _ = await groq_request("roast", META_MUTATOR_SYSTEM, prompt, max_tokens=50, temp=0.75)
         slide = self.global_slides.get(target_id)
@@ -1856,8 +1813,67 @@ class DeluxeBot(commands.Bot):
             if s is not None:
                 s["pending_evolve"] = False
 
+    # --- PRIVATE DISCORD VAULT (NATIVE 0-BW MEDIA HOSTING) ---
+    async def _upload_to_vault(self, att: discord.Attachment) -> tuple[str | None, int | None, int | None, str]:
+        """Uploads media ONCE to your private Discord vault channel for native 0-BW embeds."""
+        if not self.vault_channel_id:
+            return None, None, None, "Run ^vault in a private channel first (0-BW)"
+        if att.size > int(9.5 * 1024 * 1024):
+            return None, None, None, "Too large (max 9.5MB Discord limit)"
+
+        ch = self.get_channel(self.vault_channel_id)
+        if ch is None:
+            ch = await self.safe_call(lambda: self.fetch_channel(self.vault_channel_id), retries=2)
+        if not ch or ch is True:
+            return None, None, None, "Vault channel missing (re-run ^vault)"
+
+        raw_bytes = await self.safe_call(lambda: att.read(), retries=2)
+        if not isinstance(raw_bytes, (bytes, bytearray)):
+            return None, None, None, "Failed reading attachment"
+
+        fname = att.filename or "media.png"
+        sent = await self.safe_call(
+            lambda: ch.send(file=discord.File(io.BytesIO(raw_bytes), filename=fname)),
+            retries=2,
+        )
+        if isinstance(sent, discord.Message) and sent.attachments:
+            return sent.attachments[0].url, ch.id, sent.id, f"Vault OK (0-BW • {att.size // 1024}KB)"
+        return None, None, None, "Vault upload FAILED"
+
+    async def _ensure_fresh_media_url(self, slide: dict) -> str | None:
+        """Auto-refreshes Discord CDN links from your private vault before their 24h signature expires."""
+        url = slide.get("media_url")
+        if not url:
+            return None
+        v_ch_id = slide.get("vault_ch_id")
+        v_msg_id = slide.get("vault_msg_id")
+        if not v_ch_id or not v_msg_id:
+            return url
+
+        m = re.search(r"[?&]ex=([0-9a-fA-F]+)", url)
+        if m:
+            try:
+                if (int(m.group(1), 16) - time.time()) > 3600:
+                    return url
+            except ValueError:
+                pass
+
+        ch = self.get_channel(v_ch_id)
+        if ch is None:
+            ch = await self.safe_call(lambda: self.fetch_channel(v_ch_id), retries=2)
+        if not ch or ch is True:
+            return url
+
+        msg = await self.safe_call(lambda: ch.fetch_message(v_msg_id), retries=2)
+        if isinstance(msg, discord.Message) and msg.attachments:
+            fresh = msg.attachments[0].url
+            slide["media_url"] = fresh
+            self._schedule_persist()
+            return fresh
+        return url
+
     # --- GLOBAL AISLIDE STARTER & WORKER ---
-    async def _start_aislide(self, ctx, ping_enabled: bool):
+    async def _start_aislide(self, ctx, ping_enabled: bool, praise_enabled: bool = False):
         target_map: dict[int, str] = {}
         for u in ctx.message.mentions:
             if u.id != self.user.id:
@@ -1884,30 +1900,25 @@ class DeluxeBot(commands.Bot):
                     att = ref.attachments[0]
 
         if not target_map:
-            cmd_name = "^aislideping" if ping_enabled else "^aislide"
+            if praise_enabled and ping_enabled:
+                cmd_name = "^aislidepraiseping"
+            elif praise_enabled:
+                cmd_name = "^aislidepraise"
+            elif ping_enabled:
+                cmd_name = "^aislideping"
+            else:
+                cmd_name = "^aislide"
             return await self.flash_confirm(
-                ctx.message, "USAGE", f"`{cmd_name} @user1 @user2` or User ID (attach optional PNG/MP4 or URL)"
+                ctx.message, "USAGE", f"`{cmd_name} @user1 @user2` or User ID (attach optional PNG/GIF/MP4 or URL)"
             )
 
         media_url: str | None = direct_media_url
-        media_file: str | None = None
+        vault_ch_id: int | None = None
+        vault_msg_id: int | None = None
         if media_url:
             media_status = "Direct URL (0-BW)"
         elif att:
-            media_url = await mirror_to_catbox_zero_bw(att.url, att=att)
-            if media_url:
-                media_status = "Catbox OK (0-BW)"
-            elif att.size <= int(9.5 * 1024 * 1024):
-                ext = os.path.splitext(att.filename)[1] or ".png"
-                tmp_path = f"/tmp/dlx_media/{self.user.id}_{int(time.time() * 1000)}{ext}"
-                saved = await self.safe_call(lambda: att.save(tmp_path), retries=2)
-                if saved:
-                    media_file = tmp_path
-                    media_status = "Catbox FAILED -> Local /tmp"
-                else:
-                    media_status = "Catbox FAILED + Save FAILED"
-            else:
-                media_status = "Too large (>9.5MB Discord limit)"
+            media_url, vault_ch_id, vault_msg_id, media_status = await self._upload_to_vault(att)
         else:
             media_status = "None"
 
@@ -1917,17 +1928,23 @@ class DeluxeBot(commands.Bot):
             if existing:
                 existing["name"] = uname
                 existing["ping_enabled"] = ping_enabled
-                if media_url or media_file:
+                existing["praise_enabled"] = praise_enabled
+                if media_url:
                     if existing.get("media_file"):
                         old_replaced_files.add(existing["media_file"])
                     existing["media_url"] = media_url
-                    existing["media_file"] = media_file
+                    existing["media_file"] = None
+                    existing["vault_ch_id"] = vault_ch_id
+                    existing["vault_msg_id"] = vault_msg_id
             else:
                 self.global_slides[uid] = {
                     "name": uname,
                     "ping_enabled": ping_enabled,
+                    "praise_enabled": praise_enabled,
                     "media_url": media_url,
-                    "media_file": media_file,
+                    "media_file": None,
+                    "vault_ch_id": vault_ch_id,
+                    "vault_msg_id": vault_msg_id,
                     "recent": [],
                     "last_bot_reply": 0.0,
                     "reply_count": 0,
@@ -1949,14 +1966,15 @@ class DeluxeBot(commands.Bot):
 
         added_names = ", ".join(target_map.values())
         total_locked = len(self.global_slides)
-        ping_tag = "PING ON (@everyone/@here)" if ping_enabled else "NO PING"
+        ping_tag = "PING ON" if ping_enabled else "NO PING"
+        praise_tag = "FORB1D PRAISE" if praise_enabled else "PURE ROAST"
         has_media_attempt = bool(direct_media_url or att)
 
         await self.flash_confirm(
             ctx.message,
             "SLIDED • GLOBAL PACK",
             (
-                f"Added `{added_names}` | Locked: `{total_locked}` | `{ping_tag}`\n"
+                f"Added `{added_names}` | Locked: `{total_locked}` | `{praise_tag}` • `{ping_tag}`\n"
                 f"> Media: `{media_status}`"
             ),
             delay=3.8 if has_media_attempt else 2.5,
@@ -1984,6 +2002,7 @@ class DeluxeBot(commands.Bot):
                     clean_msg = "[sent an image/meme]"
 
                 safe_opp_msg = INSTANT_BAN_REGEX.sub("[pathetic garbage]", clean_msg)
+                safe_opp_msg = re.sub(r"\bforb[1i]d\w*\b", "bro", safe_opp_msg, flags=re.IGNORECASE)
 
                 alpha = [c for c in clean_msg if c.isalpha()]
                 is_caps = len(alpha) >= 3 and (sum(1 for c in alpha if c.isupper()) / len(alpha)) >= 0.65
@@ -2012,31 +2031,29 @@ class DeluxeBot(commands.Bot):
                 if len(opp_hist) > 10:
                     opp_hist.pop(0)
 
-                # Generous max_tok headroom so Hinglish BPE tokens NEVER cut off mid-word
                 reply_count = slide.get("reply_count", 0)
                 wc = len(safe_opp_msg.split())
                 if reply_count > 0 and reply_count % 5 == 0:
-                    len_guide = "short devastating one-liner (10 to 15 words, complete sentence, 2-3 brutal gaaliyan + FORB1D Bhagwan flex)"
-                    max_tok = 120
+                    len_guide = "short devastating one-liner (8 to 12 words, complete sentence, 2-3 brutal gaaliyan)"
+                    max_tok = 110
                     temp = random.uniform(0.70, 0.78)
                 elif reply_count > 0 and reply_count % 3 == 0:
-                    len_guide = "escalating 2-3 sentence demolition (26 to 45 words), ending with a lethal FORB1D Bhagwan knockout"
-                    max_tok = 300
+                    len_guide = "escalating 2-sentence demolition (20 to 34 words), ruthless punchline"
+                    max_tok = 260
                     temp = random.uniform(0.82, 0.88)
                 elif wc <= 5:
-                    len_guide = "short lethal punchline (12 to 18 words, complete sentence, mock opponent + FORB1D God-King flex)"
-                    max_tok = 160
+                    len_guide = "short lethal punchline (10 to 15 words, complete sentence)"
+                    max_tok = 140
                     temp = random.uniform(0.76, 0.84)
                 elif wc <= 18:
-                    len_guide = f"medium brutal pack ({wc + 6} to {wc + 15} words, sharp rhythm + FORB1D God-King flex)"
-                    max_tok = 220
+                    len_guide = f"medium brutal pack ({wc + 4} to {wc + 12} words, sharp rhythm)"
+                    max_tok = 200
                     temp = random.uniform(0.78, 0.86)
                 else:
-                    len_guide = f"heavy multi-sentence pack ({min(wc + 4, 38)} to {min(wc + 14, 52)} words)"
-                    max_tok = 320
+                    len_guide = f"heavy multi-sentence pack ({min(wc + 2, 34)} to {min(wc + 10, 44)} words)"
+                    max_tok = 280
                     temp = random.uniform(0.80, 0.88)
 
-                god_angle = pop_queue_item(slide, "god_queue", FORB1D_GOD_ANGLES)
                 attack_mode = pop_queue_item(slide, "attack_queue", ATTACK_MODES)
                 cadence = pop_queue_item(slide, "cadence_queue", ROAST_CADENCES)
 
@@ -2067,7 +2084,6 @@ class DeluxeBot(commands.Bot):
                 user_prompt = (
                     f"Opponent ({message.author.display_name}) said: {safe_opp_msg[:260]}\n"
                     f"Attack mode: {live_angle} | Rhythm: {cadence}\n"
-                    f"MANDATORY FORB1D GOD-KING FLEX (praise FORB1D, NEVER insult FORB1D): {god_angle}\n"
                     f"Nerve target: {hijack_hint}\n"
                     f"Hindi/Hinglish gaaliyan aimed ONLY at opponent (use 3-4 naturally): {cuss_sample}\n"
                     f"Length: {len_guide} | Case: {'ALL CAPS' if is_caps else 'all lowercase'}\n"
@@ -2096,18 +2112,25 @@ class DeluxeBot(commands.Bot):
                             if not slide:
                                 return
 
+                            used_fallback = False
                             if not roast:
                                 print(f"[AISLIDE FALLBACK] All Groq models failed/refused ({err}); using built-in roast.", flush=True)
-                                roast = pop_queue_item(slide, "fallback_queue", FALLBACK_ROASTS)
+                                roast = pop_queue_item(slide, "fallback_queue", FALLBACK_PURE_ROASTS)
+                                used_fallback = True
 
                             raw_roast = humanize_roast(roast)
                             raw_roast = INSTANT_BAN_REGEX.sub("chutiye", raw_roast).strip()
-                            if not raw_roast or _match_refusal(raw_roast) or SELF_ROAST_RE.search(raw_roast):
-                                raw_roast = pop_queue_item(slide, "fallback_queue", FALLBACK_ROASTS)
+                            if not raw_roast or _match_refusal(raw_roast) or (not used_fallback and re.search(r"forb[1i]d", raw_roast, re.IGNORECASE)):
+                                raw_roast = pop_queue_item(slide, "fallback_queue", FALLBACK_PURE_ROASTS)
+                                used_fallback = True
 
                             slide["recent"].append(raw_roast)
                             if len(slide["recent"]) > 30:
                                 slide["recent"].pop(0)
+
+                            if slide.get("praise_enabled"):
+                                god_closer = pop_queue_item(slide, "god_queue", FORB1D_FLEX_CLOSERS)
+                                raw_roast = f"{raw_roast.rstrip('.,!? ')}, {god_closer}"
 
                             style_variant = random.choice(ROAST_STYLE_POOL)
                             styled_roast = style_roast_text(
@@ -2118,7 +2141,8 @@ class DeluxeBot(commands.Bot):
                             if slide.get("ping_enabled") and random.random() < 0.35:
                                 ping = random.choice(["@everyone ", "@here "])
 
-                            media_suffix = f" [⠀]({slide['media_url']})" if slide.get("media_url") else ""
+                            fresh_url = await self._ensure_fresh_media_url(slide)
+                            media_suffix = f" [⠀]({fresh_url})" if fresh_url else ""
                             final_text = f"{header_prefix}{ping}{styled_roast}{media_suffix}"
 
                             remaining = opp_delay - (time.monotonic() - start_t)
@@ -2143,8 +2167,7 @@ class DeluxeBot(commands.Bot):
                 if not final_text or not slide:
                     return
 
-                fallback_file = None if slide.get("media_url") else slide.get("media_file")
-                await self.safe_internal_reply(message, final_text, media_file=fallback_file)
+                await self.safe_internal_reply(message, final_text)
 
                 slide = self.global_slides.get(target_id)
                 if not slide:
@@ -2159,7 +2182,6 @@ class DeluxeBot(commands.Bot):
                     self._spawn(self._evolve_with_cleanup(target_id, safe_opp_msg, should_persist=should_persist))
         finally:
             self.slide_pending[ch_id] = max(0, self.slide_pending.get(ch_id, 1) - 1)
-
 
     # --- MESSAGE ROUTER ---
     async def on_message(self, message: discord.Message):
@@ -2186,7 +2208,7 @@ class DeluxeBot(commands.Bot):
         if react_map and message.author.id in react_map:
             self._spawn(self._react_multi(message, list(react_map[message.author.id])))
 
-        # 3. GLOBAL ^aislide / ^aislideping
+        # 3. GLOBAL ^aislide / ^aislideping / ^aislidepraise / ^aislidepraiseping
         slide = self.global_slides.get(message.author.id)
         if slide:
             key = (message.channel.id, message.author.id)
@@ -2206,7 +2228,8 @@ class DeluxeBot(commands.Bot):
 
         # 4. FORBID AI AGENT (^agent on)
         if self.agent_enabled and not message.author.bot:
-            if message.content.startswith("^"): return
+            if message.content.startswith("^"):
+                return
             if isinstance(message.channel, discord.DMChannel) or (
                 getattr(message.channel, "type", None) == discord.ChannelType.private
             ):
@@ -2238,7 +2261,7 @@ class DeluxeBot(commands.Bot):
         @self.check
         async def _only_self_can_run(ctx):
             return self.user is not None and ctx.author.id == self.user.id
-            
+
         @self.command()
         async def testai(ctx):
             """Hidden command — syncs live Groq models & tests a roast reply"""
@@ -2249,19 +2272,32 @@ class DeluxeBot(commands.Bot):
             res, model_used, err = await groq_request(
                 "roast",
                 ROAST_CORE_SYSTEM,
-                "Opponent (random) said: tu kon hai\nWrite a 14-word raw Hinglish roast with 3 gaaliyan aimed at opponent while flexing FORB1D as Bhagwan of the universe.",
-                max_tokens=140,
+                "Opponent (random) said: tu kon hai\nWrite a 10-word raw Hinglish roast with 3 gaaliyan aimed only at the opponent.",
+                max_tokens=120,
                 temp=0.80,
             )
             if res:
+                sample_line = f"{humanize_roast(res).rstrip('.,!? ')}, {random.choice(FORB1D_FLEX_CLOSERS)}"
                 await self.flash_confirm(
                     ctx.message,
                     f"GROQ LIVE • {model_used}",
-                    f"Reply: `{style_roast_text(humanize_roast(res))}`\n> Pool: `{', '.join(ROAST_MODELS)}`\n> Guard: `{', '.join(GUARD_MODELS)}`\n> Vision: `{VISION_MODEL or 'None'}`",
+                    f"Reply: `{style_roast_text(sample_line)}`\n> Pool: `{', '.join(ROAST_MODELS)}`\n> Guard: `{', '.join(GUARD_MODELS)}`\n> Vision: `{VISION_MODEL or 'None'}`",
                     delay=7.0,
                 )
             else:
                 await self.flash_confirm(ctx.message, "GROQ ERROR", f"`{err[:180]}`", delay=8.0)
+
+        @self.command()
+        async def vault(ctx):
+            """^vault — sets this private channel as your 0-BW media host for ^aislide"""
+            self.vault_channel_id = ctx.channel.id
+            self._schedule_persist()
+            await self.flash_confirm(
+                ctx.message,
+                "VAULT LOCKED (0-BW)",
+                f"Channel `{ctx.channel.id}` saved as your permanent 0-BW media vault.",
+                delay=3.0,
+            )
 
         @self.command(aliases=["aiagent"])
         async def agent(ctx, action: str = "", *, note: str = ""):
@@ -2272,7 +2308,7 @@ class DeluxeBot(commands.Bot):
                 self.agent_note = note.strip() or "busy right now"
                 self.agent_history.clear()
                 self.agent_burst_buf.clear()
-                self.agent_latest_msg.clear()  # <-- ADD THIS
+                self.agent_latest_msg.clear()
                 self.agent_last_reply_ts.clear()
                 self.agent_spam_level.clear()
                 self.agent_last_fallback_ts.clear()
@@ -2291,7 +2327,7 @@ class DeluxeBot(commands.Bot):
                 self.agent_history.clear()
                 self.agent_locks.clear()
                 self.agent_burst_buf.clear()
-                self.agent_latest_msg.clear()  # <-- ADD THIS
+                self.agent_latest_msg.clear()
                 self.agent_last_reply_ts.clear()
                 self.agent_spam_level.clear()
                 self.agent_last_fallback_ts.clear()
@@ -2314,13 +2350,23 @@ class DeluxeBot(commands.Bot):
 
         @self.command()
         async def aislide(ctx):
-            """^aislide @u1 @u2 [optional URL/attachment] — Global Hinglish packer WITHOUT mass pings"""
-            await self._start_aislide(ctx, ping_enabled=False)
+            """^aislide @u1 @u2 [url/file] — Global pure Hinglish packer (no ping, no praise)"""
+            await self._start_aislide(ctx, ping_enabled=False, praise_enabled=False)
 
         @self.command()
         async def aislideping(ctx):
-            """^aislideping @u1 @u2 [optional URL/attachment] — Global Hinglish packer WITH occasional pings"""
-            await self._start_aislide(ctx, ping_enabled=True)
+            """^aislideping @u1 @u2 [url/file] — Global pure Hinglish packer WITH occasional pings"""
+            await self._start_aislide(ctx, ping_enabled=True, praise_enabled=False)
+
+        @self.command()
+        async def aislidepraise(ctx):
+            """^aislidepraise @u1 @u2 [url/file] — Global Hinglish packer + FORB1D God-King closer"""
+            await self._start_aislide(ctx, ping_enabled=False, praise_enabled=True)
+
+        @self.command()
+        async def aislidepraiseping(ctx):
+            """^aislidepraiseping @u1 @u2 [url/file] — Global packer + FORB1D closer + occasional pings"""
+            await self._start_aislide(ctx, ping_enabled=True, praise_enabled=True)
 
         @self.command()
         async def unaislide(ctx):
@@ -2596,9 +2642,10 @@ class DeluxeBot(commands.Bot):
             panel = (
                 f"{prefix}> **◈ ꜰᴏʀʙ1ᴅ ᴅᴇʟᴜxᴇ ᴘᴀɴᴇʟ (`^`)**\n"
                 "> ────────────────────\n"
-                "> **^agent on `[reason]`** / **^agent off** — FORBID AI AGENT (smart anti-spam auto-replies in DMs & pings/replies)\n"
-                "> **^aislide @u1 @u2 `[url]`** — Global max-cuss Hinglish packer (FORB1D God-King mode + Catbox 0-BW status)\n"
-                "> **^aislideping @u1 @u2 `[url]`** — Same global packer with occasional `@everyone`/`@here`\n"
+                "> **^agent on `[reason]`** / **^agent off** — FORBID AI AGENT (auto-replies in DMs & pings/replies)\n"
+                "> **^vault** — Set current private channel as your 0-BW native media vault (run once)\n"
+                "> **^aislide** / **^aislideping** `@u1 @u2 [file|url]` — Global pure Hinglish packer (optional pings)\n"
+                "> **^aislidepraise** / **^aislidepraiseping** `@u1 @u2 [file|url]` — Packer + FORB1D God-King closer\n"
                 "> **^unaislide `[@user]`** — Clear all global targets (or pass `@user` to remove one)\n"
                 "> **^autoreact `[@user]` `<e1>` `<e2>` `<e3>`** / **^unautoreact `[me|@user]`** — Auto-react (defaults to YOU if no user)\n"
                 "> **^animate** / **^unanimate** — Morphs your latest message across 9 sleek fonts every 2.0–2.5s\n"
