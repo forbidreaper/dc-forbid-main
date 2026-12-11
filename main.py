@@ -46,7 +46,7 @@ VISION_MODEL: str = ""
 
 NON_CHAT_FILTERS = (
     "whisper", "tts", "playai", "orpheus", "guard", "safeguard",
-    "embed", "moderation", "audio", "compound"
+    "embed", "moderation", "audio", "compound", "allam"
 )
 VISION_HINTS = ("qwen3.8", "vision", "-vl", "vl-", "muse-spark", "scout", "maverick", "pixtral")
 
@@ -229,7 +229,8 @@ UNCENSOR_PATTERNS = (
 # Catches accidental inverted grammar where the LLM addresses/curses FORB1D instead of the opponent
 SELF_ROAST_RE = re.compile(
     r"\bforb[1i]d\b[\s,:\-]{0,6}(?:"
-    r"tu\b|teri\s+(?:maa|ma|behen|bhen|gaand|gand|chut|shakal)|"
+    r"tu\b|k[aei]\s+(?:baap|bhosdi\w*|chut\w*|gaand\w*|gand\w*|lund\w*|lode\w*|randi\w*|kutt\w*|suar\b)|"
+    r"teri\s+(?:maa|ma|behen|bhen|gaand|gand|chut|shakal)|"
     r"mc\b|bc\b|bsdk\b|bhosdi\w*|madarchod\w*|behenchod\w*|bhenchod\w*|"
     r"chutiy\w*|gand\w*|lodu\b|laud\w*|bhadw\w*|randi\w*|haram\w*|"
     r"kutt\w*|suar\b|nalla\b|chinal\w*|fuck\w*|bitch\w*|clown\b|loser\b"
@@ -695,32 +696,44 @@ def _extract_retry_after(exc: discord.HTTPException, attempt: int) -> float:
 
 
 # --- ZERO-BANDWIDTH MEDIA HOSTING (CATBOX URLUPLOAD WITH 2-ATTEMPT RETRY) ---
-async def mirror_to_catbox_zero_bw(source_url: str) -> str | None:
-    """
-    Asks Catbox to pull the attachment straight from Discord's CDN (~150 bytes outbound).
-    Retries once on transient errors before falling back to local storage.
-    """
+async def mirror_to_catbox_zero_bw(source_url: str, att: discord.Attachment | None = None) -> str | None:
     if not http_session or http_session.closed or not source_url:
         return None
-    for attempt in range(2):
+    # 1. Try 0-BW urlupload first
+    try:
+        form = aiohttp.FormData()
+        form.add_field("reqtype", "urlupload")
+        form.add_field("url", source_url)
+        async with http_session.post(
+            CATBOX_API_URL,
+            data=form,
+            headers={"User-Agent": BROWSER_UA},
+            timeout=aiohttp.ClientTimeout(total=10),
+        ) as resp:
+            body = (await resp.text()).strip()
+            if resp.status == 200 and "files.catbox.moe" in body and body.startswith("http"):
+                return body
+    except Exception as e:
+        print(f"[CATBOX URLUPLOAD WARN] {e}", flush=True)
+
+    # 2. Fallback: one-time multipart fileupload (up to 9.5 MB)
+    if att and att.size <= int(9.5 * 1024 * 1024):
         try:
+            raw_bytes = await att.read()
             form = aiohttp.FormData()
-            form.add_field("reqtype", "urlupload")
-            form.add_field("url", source_url)
+            form.add_field("reqtype", "fileupload")
+            form.add_field("fileToUpload", raw_bytes, filename=att.filename or "media.png")
             async with http_session.post(
                 CATBOX_API_URL,
                 data=form,
                 headers={"User-Agent": BROWSER_UA},
-                timeout=aiohttp.ClientTimeout(total=12),
+                timeout=aiohttp.ClientTimeout(total=20),
             ) as resp:
                 body = (await resp.text()).strip()
                 if resp.status == 200 and "files.catbox.moe" in body and body.startswith("http"):
                     return body
-                print(f"[CATBOX WARN attempt {attempt + 1}] HTTP {resp.status}: {body[:120]}", flush=True)
         except Exception as e:
-            print(f"[CATBOX ZERO-BW WARN attempt {attempt + 1}] {e}", flush=True)
-        if attempt == 0:
-            await asyncio.sleep(1.2)
+            print(f"[CATBOX FILEUPLOAD WARN] {e}", flush=True)
     return None
 
 
@@ -1881,10 +1894,10 @@ class DeluxeBot(commands.Bot):
         if media_url:
             media_status = "Direct URL (0-BW)"
         elif att:
-            media_url = await mirror_to_catbox_zero_bw(att.url)
+            media_url = await mirror_to_catbox_zero_bw(att.url, att=att)
             if media_url:
                 media_status = "Catbox OK (0-BW)"
-            elif att.size <= int(1.5 * 1024 * 1024):
+            elif att.size <= int(9.5 * 1024 * 1024):
                 ext = os.path.splitext(att.filename)[1] or ".png"
                 tmp_path = f"/tmp/dlx_media/{self.user.id}_{int(time.time() * 1000)}{ext}"
                 saved = await self.safe_call(lambda: att.save(tmp_path), retries=2)
@@ -1894,7 +1907,7 @@ class DeluxeBot(commands.Bot):
                 else:
                     media_status = "Catbox FAILED + Save FAILED"
             else:
-                media_status = "Catbox FAILED (>1.5MB skipped)"
+                media_status = "Too large (>9.5MB Discord limit)"
         else:
             media_status = "None"
 
