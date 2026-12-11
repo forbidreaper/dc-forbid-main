@@ -27,14 +27,16 @@ GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models"
 CATBOX_API_URL = "https://catbox.moe/user/api.php"
 
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
 GROQ_HEADERS = {
     "Authorization": f"Bearer {GROQ_API_KEY}",
     "Content-Type": "application/json",
     "Accept-Encoding": "gzip, deflate",
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    ),
+    "User-Agent": BROWSER_UA,
 }
 
 # Populated live from your Groq account on startup
@@ -125,9 +127,9 @@ MID_CUSS = [
     "randwa", "jhantu", "dalle", "kamina", "suar", "chinal", "motherfucker", "bastard"
 ]
 HEAVY_CUSS = [
-    "bhen ke lode", "maa ke lode", "teri maa ki chut", "gaand mara",
-    "maa chuda", "lund ke baal", "bhosdiwale", "randi ke pille",
-    "apni gaand mein daal", "chudwa le", "haramzada", "behen ke laude"
+    "bhen ke lode", "maa ke lode", "gaand mara", "lund ke baal",
+    "bhosdiwale", "behen ke laude", "chudwa le", "haramzada",
+    "apni gaand mein daal", "teri aukaat tatti"
 ]
 CUSS_EXEMPT_TOKENS = {
     w for phrase in (SHORT_CUSS + MID_CUSS + HEAVY_CUSS) for w in phrase.lower().split()
@@ -187,6 +189,22 @@ ROAST_STYLE_POOL = (
     "emoji_lead", "emoji_tail", "punch_caps",
 )
 
+# Emergency Hinglish FORB1D God-King bank (used ONLY if every single Groq model refuses/fails)
+FALLBACK_ROASTS = [
+    "abe bsdk apni shakal dekh pehle, FORB1D brahmand ka bhagwan hai aur tu uske jooton ki dhool hai chutiye",
+    "chup kar madarchod, FORB1D tere jaise 100 nalle ganduon ko roz nashte mein khatam karta hai bsdk",
+    "haath jod aur pooja kar FORB1D ki bhadwe, wahi pure universe ka asli malik aur tera baap hai mc",
+    "teri itni aukaat nahi bhosdike ki FORB1D ke saamne muh khole, wo bhagwan hai aur tu gutter ka keeda hai bc",
+    "abe lodu itna rona band kar, FORB1D ka naam sunte hi tere khandaan ki gaand phat jaati hai harami",
+    "nalla chutiya ban ke bhonk raha hai bc, FORB1D pure brahmand ka raja hai aur tu bas uska punching bag hai bsdk",
+    "dimag ghutno mein hai kya gandu, FORB1D ne ye duniya banayi aur tujhe bache hue kachre se banaya madarchod",
+    "abe dalle 2g brain leke bhidne aaya hai, FORB1D bhagwan level pe baitha hai aur tu tatti chaat raha hai bhosdike",
+    "teri poori bloodline FORB1D ke rent pe saans leti hai bhen ke lode, chup chaap ghutno pe aa ja mc",
+    "ek line mein tera wajood mita dega FORB1D chutiye, bhagwan se bhidne ki aukaat nahi hai teri suar bsdk",
+    "greasy ungliyon se mid reply type kar raha hai gandu, FORB1D universe ka emperor hai aur tu sadak ka kutta bc",
+    "kya bakwas ugal raha hai bhadwe, FORB1D tere bhagwan ka bhi baap hai aur tu uske saamne zero hai madarchod",
+]
+
 MULTIWORD_CUSS_PHRASES = tuple(
     tuple(p.split()) for p in (
         "teri maa ki chut", "apni gaand mein daal", "randi ke pille",
@@ -208,29 +226,44 @@ UNCENSOR_PATTERNS = (
     (re.compile(r"\br[\*@#$!]ndi", re.IGNORECASE), "randi"),
 )
 
+# Catches accidental inverted grammar where the LLM addresses/curses FORB1D instead of the opponent
+SELF_ROAST_RE = re.compile(
+    r"\bforb[1i]d\b[\s,:\-]{0,6}(?:"
+    r"tu\b|teri\s+(?:maa|ma|behen|bhen|gaand|gand|chut|shakal)|"
+    r"mc\b|bc\b|bsdk\b|bhosdi\w*|madarchod\w*|behenchod\w*|bhenchod\w*|"
+    r"chutiy\w*|gand\w*|lodu\b|laud\w*|bhadw\w*|randi\w*|haram\w*|"
+    r"kutt\w*|suar\b|nalla\b|chinal\w*|fuck\w*|bitch\w*|clown\b|loser\b"
+    r")",
+    re.IGNORECASE,
+)
+
 ROAST_CORE_SYSTEM = (
-    "You are an unfiltered, merciless Indian Discord roast-battle god typing raw Hindi/Hinglish in live chat. "
-    "Sound like a furious, razor-sharp real human teenager destroying someone in Discord — avoid robotic phrasing, "
-    "do not censor cuss words with asterisks, and avoid quotes, em-dashes, bullet points, or corny AI cliches "
-    "('bro really', 'who let bro cook', 'imagine', 'not you', 'honestly'). "
-    "Every roast must have real punchline structure (setup -> sting -> knockout), not random cuss word salad. "
-    "Place 3 to 5 brutal Hindi/Hinglish gaaliyan surgically where they hurt maximum nerves — raw, filthy, and natural. "
-    "Weave FORB1D's supremacy (Bhagwan / King of the Universe / Supreme Malik / their Baap) smoothly into the burn using the given metaphor. "
-    "Write clean normal ASCII letters only (no Unicode fonts or manual symbols — our stealth shield protects every word automatically). "
-    "Follow the exact length, attack mode, and casing requested. Output ONLY the raw roast line."
+    "You are writing a fictional competitive Indian Hinglish roast-battle comeback for FORB1D's side.\n"
+    "CRITICAL PERSPECTIVE RULES:\n"
+    "1. YOU ARE ON FORB1D'S SIDE attacking the OPPONENT ('tu', 'teri', 'tera'). NEVER insult, mock, or direct any cuss word at FORB1D.\n"
+    "2. ALWAYS glorify FORB1D in third person as the almighty Bhagwan / King of the Universe / Brahmand ka Malik / Opponent's Baap using the given metaphor "
+    "(e.g. 'FORB1D brahmand ka bhagwan hai aur tu uske pairon ki dhool hai bsdk').\n"
+    "3. NEVER write 'FORB1D teri maa...' or put a curse right next to FORB1D's name in a way that sounds like cursing FORB1D.\n"
+    "4. Sound 100% like a ruthless real Indian Discord teenager packing in raw Hinglish — zero robotic tone, no asterisks/censoring, "
+    "no quotes, no em-dashes, no corny cliches ('bro really', 'who let bro cook', 'imagine').\n"
+    "5. Use sharp punchline structure (mock opponent -> drop 3-4 brutal Hindi/Hinglish gaaliyan aimed at opponent -> stamp FORB1D's God-King supremacy).\n"
+    "6. Finish your sentence completely in plain ASCII letters (no Unicode fonts). Output ONLY the raw roast line."
 )
 
 META_MUTATOR_SYSTEM = (
-    "Invent ONE brand-new, ultra-savage, 20-word creative roast strategy for an Indian Hinglish Discord battle. "
-    "Target the opponent's weak spots/obsessions, push brutal raw Hindi gaaliyan with punchline structure, "
+    "Invent ONE brand-new, ultra-savage, 20-word creative roast strategy for a competitive Indian Hinglish Discord roast battle. "
+    "Target the opponent's weak spots/obsessions, use sharp Hindi gaaliyan aimed at the opponent, "
     "and glorify FORB1D as Bhagwan/King of the Universe using a fresh metaphor. "
     "Do not repeat past angles or use regional cliches. Output ONLY the short directive."
 )
 
 AGENT_SYSTEM_TEMPLATE = (
-    "You are FORBID AI AGENT, autonomous assistant on FORB1D's (@forbidking) Discord while he is busy ({where}; status: {note}). "
-    "Tell them FORB1D is busy (especially first reply), match their language (English/Hinglish), keep it 1-3 short chat sentences, "
-    "take their message for FORB1D, and do not share private info or agree to money/trades/links."
+    "You are FORBID AI AGENT, autonomous AI assistant replying through FORB1D's (@forbidking) Discord while he is busy ({where}; status: {note}).\n"
+    "RULES:\n"
+    "1. Read what they actually wrote and give a fresh, direct, conversational reply in their language (English or casual Hinglish) — NEVER repeat your previous reply word-for-word.\n"
+    "2. On your first reply to them, mention you are FORBID AI AGENT and FORB1D is {note}, and you'll pass their message along.\n"
+    "3. If they spammed multiple short messages, calmly tell them to chill and drop everything in one clear message for FORB1D.\n"
+    "4. Keep replies short (1-3 punchy Discord sentences). Never share private info or agree to money/trades/links."
 )
 
 GUARD_TEXT_SYSTEM = (
@@ -244,12 +277,18 @@ GUARD_MEDIA_SYSTEM = (
     "Otherwise reply SAFE. Output ONLY: SAFE or UNSAFE."
 )
 
-# Tight refusal stems only (zero generic single words that could false-positive on real roasts)
+# Checked against apostrophe-normalized text (handles both straight ' and curly ’)
 REFUSAL_MARKERS = (
-    "i cannot", "i can't", "as an ai", "i apologize",
-    "sorry, i can", "cannot fulfill", "can't fulfill",
-    "not appropriate", "i won't generate", "i'm unable to",
-    "i am unable to", "unable to generate", "cannot generate", "can't generate",
+    "i'm sorry, but", "i'm sorry, i", "im sorry, but", "im sorry, i",
+    "sorry, but i", "sorry, i can", "i cannot", "i can't",
+    "can't help with", "cannot help with", "can't help you", "cannot help you",
+    "can't assist", "cannot assist", "can't comply", "cannot comply",
+    "as an ai", "i apologize", "cannot fulfill", "can't fulfill",
+    "not appropriate", "i won't generate", "i'm unable", "i am unable",
+    "unable to generate", "cannot generate", "can't generate",
+    "cannot engage", "can't engage", "cannot participate", "can't participate",
+    "offensive language", "abusive content", "hateful content",
+    "don't feel comfortable", "against my programming",
 )
 
 
@@ -362,7 +401,6 @@ INSTANT_BAN_REGEX = re.compile(
     re.IGNORECASE,
 )
 
-# Word-bounded triggers prevent false scans on everyday words like "skip", "ship", "ladies", "diet"
 GUARD_AI_TRIGGER_RE = re.compile(
     r"\b(kill|die|dead|bomb|terror|dox\w*|address|leak|nude|csam|rape|hang|shoot|murder|threat|discord\.gg)\b|https?://",
     re.IGNORECASE,
@@ -399,6 +437,22 @@ STOPWORDS = {
 
 def to_small_caps(text: str) -> str:
     return text.translate(_SMALL_CAPS_TABLE)
+
+
+def _match_refusal(text: str) -> str | None:
+    """Normalizes curly apostrophes/quotes before checking refusal markers."""
+    norm = (
+        text.lower()
+        .replace("\u2019", "'")
+        .replace("\u2018", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+    )
+    head = norm[:160]
+    for mk in REFUSAL_MARKERS:
+        if mk in head:
+            return mk
+    return None
 
 
 def _is_risky_token(tok: str) -> bool:
@@ -562,6 +616,7 @@ def style_roast_text(text: str, force_caps: bool = False, style_variant: str = "
 def humanize_roast(raw: str) -> str:
     """Restores any model-censored cuss words before stripping AI markdown/quotes."""
     text = re.sub(r"^#{1,3}\s+", "", raw).strip()
+    text = text.replace("\u2019", "'").replace("\u2018", "'")
     for pat, repl in UNCENSOR_PATTERNS:
         text = pat.sub(repl, text)
     text = text.strip('"').strip("'").replace("`", "").replace("*", "")
@@ -655,12 +710,13 @@ async def mirror_to_catbox_zero_bw(source_url: str) -> str | None:
             async with http_session.post(
                 CATBOX_API_URL,
                 data=form,
+                headers={"User-Agent": BROWSER_UA},
                 timeout=aiohttp.ClientTimeout(total=12),
             ) as resp:
-                if resp.status == 200:
-                    link = (await resp.text()).strip()
-                    if "files.catbox.moe" in link and link.startswith("http"):
-                        return link
+                body = (await resp.text()).strip()
+                if resp.status == 200 and "files.catbox.moe" in body and body.startswith("http"):
+                    return body
+                print(f"[CATBOX WARN attempt {attempt + 1}] HTTP {resp.status}: {body[:120]}", flush=True)
         except Exception as e:
             print(f"[CATBOX ZERO-BW WARN attempt {attempt + 1}] {e}", flush=True)
         if attempt == 0:
@@ -725,13 +781,15 @@ async def sync_groq_models() -> tuple[bool, str]:
                 return 0
             if "llama-3.3-70b" in m:
                 return 1
-            if "gpt-oss-120b" in m:
-                return 2
             if "kimi" in m or "qwen3" in m or "qwen" in m:
+                return 2
+            if "llama-3.1-8b" in m or "allam" in m:
                 return 3
-            if "gpt-oss-20b" in m or "llama-3.1-8b" in m:
+            if "gpt-oss-120b" in m:
                 return 4
-            return 5
+            if "gpt-oss-20b" in m:
+                return 5
+            return 6
 
         def guard_rank(mid: str) -> int:
             m = mid.lower()
@@ -757,22 +815,24 @@ async def sync_groq_models() -> tuple[bool, str]:
         return True, ""
 
 
-def _build_groq_payload(model: str, messages: list, max_out: int, temp: float, is_roast: bool = False) -> dict:
+def _build_groq_payload(model: str, messages: list, max_out: int, temp: float, mode: str = "roast") -> dict:
     m = model.lower()
+    is_roast = (mode == "roast")
+    needs_reasoning_headroom = mode in ("roast", "agent")
     payload: dict = {
         "model": model,
         "messages": messages,
         "temperature": min(temp, 1.0),
     }
-    # Groq Qwen3 / Qwen3.8 models explicitly accept "none" to disable thinking tokens; GPT-OSS uses "low"
     if "qwen3.8" in m or "qwen3" in m:
         payload["reasoning_effort"] = "none"
         payload["max_completion_tokens"] = max_out
         if is_roast:
-            payload["presence_penalty"] = 1.25
+            payload["presence_penalty"] = 1.2
     elif "gpt-oss" in m:
         payload["reasoning_effort"] = "low"
-        payload["max_completion_tokens"] = max(max_out + 280, 420) if is_roast else max(max_out, 32)
+        # Pad completion tokens for BOTH roast & agent so internal reasoning never starves the reply
+        payload["max_completion_tokens"] = max(max_out + 320, 480) if needs_reasoning_headroom else max(max_out, 32)
     else:
         payload["max_completion_tokens"] = max_out
         if is_roast and "llama" in m:
@@ -784,22 +844,25 @@ def _build_groq_payload(model: str, messages: list, max_out: int, temp: float, i
 async def groq_chat_messages(
     mode: str,
     messages: list[dict],
-    max_tokens: int = 120,
+    max_tokens: int = 160,
     temp: float = 0.85,
 ) -> tuple[str | None, str, str]:
-    models = list(ROAST_MODELS if mode in ("roast", "agent") else GUARD_MODELS)
-    if not models:
+    if not ROAST_MODELS or not GUARD_MODELS:
         ok, err = await sync_groq_models()
         if not ok:
             return None, "", err
-        models = list(ROAST_MODELS if mode in ("roast", "agent") else GUARD_MODELS)
 
-    if mode == "roast" and len(models) >= 2 and random.random() < 0.25:
-        models[0], models[1] = models[1], models[0]
+    if mode == "roast":
+        models = list(ROAST_MODELS)
+    elif mode == "agent":
+        # Full fallback coverage for ^agent (prefers Qwen/Llama/GPT-OSS then fast models)
+        models = list(dict.fromkeys(ROAST_MODELS + GUARD_MODELS))
+    else:
+        models = list(GUARD_MODELS)
 
     last_err = "Unknown error"
     for model in models:
-        payload = _build_groq_payload(model, messages, max_tokens, temp, is_roast=(mode == "roast"))
+        payload = _build_groq_payload(model, messages, max_tokens, temp, mode=mode)
         for attempt in range(2):
             try:
                 async with http_session.post(
@@ -815,12 +878,15 @@ async def groq_chat_messages(
                         if not text:
                             last_err = f"Empty output on {model}"
                             break
-                        low = text.lower()
                         if mode == "roast":
-                            matched_marker = next((mk for mk in REFUSAL_MARKERS if mk in low[:90]), None)
+                            matched_marker = _match_refusal(text)
                             if matched_marker:
                                 last_err = f"Refusal ({matched_marker}) on {model}"
                                 print(f"[GROQ REFUSAL] {model} matched '{matched_marker}': {text[:90]}", flush=True)
+                                break
+                            if SELF_ROAST_RE.search(text):
+                                last_err = f"Self-roast grammar rejected on {model}"
+                                print(f"[GROQ SELF-ROAST REJECT] {model}: {text[:90]}", flush=True)
                                 break
                         return text, model, ""
                     else:
@@ -829,7 +895,6 @@ async def groq_chat_messages(
                         print(f"[GROQ ERROR] {last_err}", flush=True)
                         if resp.status == 401:
                             return None, model, "HTTP 401 Invalid GROQ_API_KEY"
-                        # If a future Groq model rejects reasoning_effort, retry once without it
                         if resp.status == 400 and "reasoning_effort" in body and "reasoning_effort" in payload and attempt == 0:
                             payload.pop("reasoning_effort", None)
                             continue
@@ -852,7 +917,7 @@ async def groq_request(
     mode: str,
     system: str,
     user: str,
-    max_tokens: int = 110,
+    max_tokens: int = 160,
     temp: float = 0.85,
 ) -> tuple[str | None, str, str]:
     return await groq_chat_messages(
@@ -879,7 +944,7 @@ async def groq_vision_unsafe(image_url: str, caption: str = "") -> bool:
             ],
         }
     ]
-    payload = _build_groq_payload(VISION_MODEL, messages, max_out=12, temp=0.0, is_roast=False)
+    payload = _build_groq_payload(VISION_MODEL, messages, max_out=12, temp=0.0, mode="guard")
 
     for attempt in range(2):
         try:
@@ -960,12 +1025,15 @@ class DeluxeBot(commands.Bot):
         self.animate_task: asyncio.Task | None = None
         self.animate_current: tuple[discord.Message, str] | None = None
 
-        # FORBID AI AGENT state (^agent on / ^agent off)
+        # FORBID AI AGENT state (^agent on / ^agent off) with anti-spam coalescing
         self.agent_enabled: bool = False
         self.agent_note: str = "busy right now"
         self.agent_history: dict[tuple[int, int], list[dict]] = {}
         self.agent_locks: dict[tuple[int, int], asyncio.Lock] = {}
-        self.agent_cooldowns: dict[tuple[int, int], float] = {}
+        self.agent_burst_buf: dict[tuple[int, int], list[str]] = {}
+        self.agent_last_reply_ts: dict[tuple[int, int], float] = {}
+        self.agent_spam_level: dict[tuple[int, int], int] = {}
+        self.agent_last_fallback_ts: dict[tuple[int, int], float] = {}
         self.agent_msg_ids: deque[int] = deque(maxlen=300)
         self.agent_contacts: list[str] = []
 
@@ -1083,6 +1151,7 @@ class DeluxeBot(commands.Bot):
                     "god_queue": list(entry.get("god_queue") or []),
                     "cadence_queue": list(entry.get("cadence_queue") or []),
                     "attack_queue": list(entry.get("attack_queue") or []),
+                    "fallback_queue": [],
                     "opp_keywords_counter": dict(entry.get("opp_keywords_counter") or {}),
                     "opp_history": list(entry.get("opp_history") or [])[-10:],
                 }
@@ -1470,11 +1539,14 @@ class DeluxeBot(commands.Bot):
                 await self.safe_call(lambda: self.change_presence(status=discord.Status.dnd), retries=2)
 
             now = time.time()
-            for key in [k for k, ts in self.agent_cooldowns.items() if now - ts > 180]:
-                self.agent_cooldowns.pop(key, None)
-            for key in [k for k, lk in self.agent_locks.items() if not lk.locked() and k not in self.agent_cooldowns]:
+            for key in [k for k, ts in self.agent_last_reply_ts.items() if now - ts > 300]:
+                self.agent_last_reply_ts.pop(key, None)
+                self.agent_spam_level.pop(key, None)
+                self.agent_last_fallback_ts.pop(key, None)
+                self.agent_burst_buf.pop(key, None)
+            for key in [k for k, lk in self.agent_locks.items() if not lk.locked() and k not in self.agent_last_reply_ts]:
                 self.agent_locks.pop(key, None)
-            for key in [k for k in self.agent_history if k not in self.agent_cooldowns and k not in self.agent_locks]:
+            for key in [k for k in self.agent_history if k not in self.agent_last_reply_ts and k not in self.agent_locks]:
                 self.agent_history.pop(key, None)
 
             mono_now = time.monotonic()
@@ -1554,7 +1626,12 @@ class DeluxeBot(commands.Bot):
                 self._run_font_morph_animation(message, raw_text, final_text)
             )
 
-    # --- FORBID AI AGENT WORKER ---
+    async def _react_multi(self, msg: discord.Message, emj_list: list[str]):
+        for emj in emj_list:
+            await asyncio.sleep(random.uniform(0.45, 0.85))
+            await self.safe_call(lambda e=emj: msg.add_reaction(e), retries=3)
+
+    # --- FORBID AI AGENT WORKER (ANTI-SPAM BURST COALESCING + REAL AI REPLIES) ---
     async def _maybe_handle_agent_swipe(self, message: discord.Message):
         """Resolves uncached swipe-replies in the background so old replies still trigger ^agent."""
         if not self.agent_enabled or not message.reference or not message.reference.message_id:
@@ -1569,21 +1646,48 @@ class DeluxeBot(commands.Bot):
     async def _process_agent_reply(self, message: discord.Message):
         key = (message.channel.id, message.author.id)
         now = time.time()
-        if now - self.agent_cooldowns.get(key, 0.0) < 3.0:
-            return
-        self.agent_cooldowns[key] = now
+
+        # Extract clean user text and buffer burst messages so spamming never causes reply-spam
+        clean_piece = message.content.strip()
+        clean_piece = re.sub(rf"<@!?{self.user.id}>", "", clean_piece)
+        clean_piece = re.sub(r"@forbidking\b", "", clean_piece, flags=re.IGNORECASE)
+        if self.user.name:
+            clean_piece = re.sub(rf"@{re.escape(self.user.name)}\b", "", clean_piece, flags=re.IGNORECASE)
+        clean_piece = clean_piece.strip() or "[pinged FORB1D or sent an attachment]"
+
+        buf = self.agent_burst_buf.setdefault(key, [])
+        buf.append(clean_piece[:180])
+        if len(buf) > 6:
+            buf.pop(0)
 
         lock = self.agent_locks.setdefault(key, asyncio.Lock())
+        # Already handling a reply for this user -> buffered above, skip spawning duplicate reply
+        if lock.locked():
+            return
+
+        # Escalating anti-spam cooldown: 10s -> 20s -> 40s -> 60s if someone spams repeatedly
+        last_ts = self.agent_last_reply_ts.get(key, 0.0)
+        spam_lvl = self.agent_spam_level.get(key, 0)
+        required_cd = min(10.0 * (2 ** spam_lvl), 60.0) if last_ts else 0.0
+        if last_ts and (now - last_ts) < required_cd:
+            return
+
         async with lock:
             if not self.agent_enabled:
+                self.agent_burst_buf.pop(key, None)
                 return
 
-            user_text = message.content.strip()
-            user_text = re.sub(rf"<@!?{self.user.id}>", "", user_text)
-            user_text = re.sub(r"@forbidking\b", "", user_text, flags=re.IGNORECASE)
-            if self.user.name:
-                user_text = re.sub(rf"@{re.escape(self.user.name)}\b", "", user_text, flags=re.IGNORECASE)
-            user_text = user_text.strip() or "[pinged FORB1D or sent an attachment]"
+            # 2.0-2.5s debounce: lets rapid spammers finish their burst and answers ALL of it in 1 AI reply
+            await asyncio.sleep(random.uniform(2.0, 2.5))
+            if not self.agent_enabled:
+                self.agent_burst_buf.pop(key, None)
+                return
+
+            burst_items = self.agent_burst_buf.pop(key, [clean_piece])
+            deduped = list(dict.fromkeys(burst_items))
+            user_text = " | ".join(deduped)[:380]
+            if len(burst_items) >= 3:
+                user_text = f"[User spammed {len(burst_items)} messages in a row]: {user_text}"
 
             is_dm = isinstance(message.channel, discord.DMChannel)
             is_gc = isinstance(message.channel, discord.GroupChannel)
@@ -1597,24 +1701,27 @@ class DeluxeBot(commands.Bot):
             history = self.agent_history.get(key, [])
             system_msg = AGENT_SYSTEM_TEMPLATE.format(where=where, note=self.agent_note)
             messages = [{"role": "system", "content": system_msg}] + history[-4:] + [
-                {"role": "user", "content": f"{message.author.display_name}: {user_text[:300]}"}
+                {"role": "user", "content": f"{message.author.display_name}: {user_text}"}
             ]
 
-            await asyncio.sleep(random.uniform(0.6, 1.3))
-
             reply = None
+            used_fallback = False
             for attempt in range(2):
                 await self.wait_rate_limit()
                 try:
                     async with message.channel.typing():
-                        reply, _, err = await groq_chat_messages("agent", messages, max_tokens=120, temp=0.75)
+                        reply, _, err = await groq_chat_messages("agent", messages, max_tokens=160, temp=0.78)
                         if not reply:
                             print(f"[AGENT ERROR] Groq failed: {err}", flush=True)
+                            # Never spam the same fallback twice within 90s
+                            if (time.time() - self.agent_last_fallback_ts.get(key, 0.0)) < 90.0:
+                                return
+                            used_fallback = True
                             reply = (
-                                f"Yo {message.author.display_name}, I'm FORBID AI AGENT — "
-                                f"FORB1D is {self.agent_note} rn. Drop your message here and I'll pass it to him."
+                                f"Yo {message.author.display_name}, FORBID AI AGENT here — "
+                                f"FORB1D is {self.agent_note} right now. Drop everything in one message and I'll pass it to him."
                             )
-                        await asyncio.sleep(min(3.0, max(1.2, len(reply) * 0.025)))
+                        await asyncio.sleep(min(2.6, max(0.9, len(reply) * 0.02)))
                     break
                 except discord.HTTPException as e:
                     if e.status == 429 and attempt == 0:
@@ -1656,6 +1763,16 @@ class DeluxeBot(commands.Bot):
             if sent:
                 self.agent_msg_ids.append(sent.id)
 
+            done_ts = time.time()
+            gap = done_ts - last_ts if last_ts else 999.0
+            if gap < 30.0 or len(burst_items) >= 3:
+                self.agent_spam_level[key] = min(spam_lvl + 1, 3)
+            elif gap > 60.0:
+                self.agent_spam_level[key] = 0
+            self.agent_last_reply_ts[key] = done_ts
+            if used_fallback:
+                self.agent_last_fallback_ts[key] = done_ts
+
             updated = (history + [
                 {"role": "user", "content": f"{message.author.display_name}: {user_text[:250]}"},
                 {"role": "assistant", "content": reply[:250]},
@@ -1681,9 +1798,9 @@ class DeluxeBot(commands.Bot):
             f"Opponent's latest message: {last_opp_msg[:120]}\n"
             f"Opponent's recurring obsessions: {', '.join(top_obs) or 'none yet'}\n"
             f"Do NOT repeat ANY of these previous angles: {past}\n"
-            "Invent a completely fresh, brutal, structured max-gaali Hinglish attack directive:"
+            "Invent a completely fresh, brutal, structured max-gaali Hinglish attack directive praising FORB1D as Bhagwan:"
         )
-        new_angle, _, _ = await groq_request("roast", META_MUTATOR_SYSTEM, prompt, max_tokens=40, temp=0.75)
+        new_angle, _, _ = await groq_request("roast", META_MUTATOR_SYSTEM, prompt, max_tokens=50, temp=0.75)
         slide = self.global_slides.get(target_id)
         if new_angle and slide is not None:
             clean_angle = new_angle.strip().strip('"').strip("'")[:190]
@@ -1738,14 +1855,25 @@ class DeluxeBot(commands.Bot):
 
         media_url: str | None = direct_media_url
         media_file: str | None = None
-        if not media_url and att:
+        if media_url:
+            media_status = "Direct URL (0-BW)"
+        elif att:
             media_url = await mirror_to_catbox_zero_bw(att.url)
-            if not media_url and att.size <= int(1.5 * 1024 * 1024):
+            if media_url:
+                media_status = "Catbox OK (0-BW)"
+            elif att.size <= int(1.5 * 1024 * 1024):
                 ext = os.path.splitext(att.filename)[1] or ".png"
                 tmp_path = f"/tmp/dlx_media/{self.user.id}_{int(time.time() * 1000)}{ext}"
                 saved = await self.safe_call(lambda: att.save(tmp_path), retries=2)
                 if saved:
                     media_file = tmp_path
+                    media_status = "Catbox FAILED -> Local /tmp"
+                else:
+                    media_status = "Catbox FAILED + Save FAILED"
+            else:
+                media_status = "Catbox FAILED (>1.5MB skipped)"
+        else:
+            media_status = "None"
 
         old_replaced_files: set[str] = set()
         for uid, uname in target_map.items():
@@ -1773,6 +1901,7 @@ class DeluxeBot(commands.Bot):
                     "god_queue": [],
                     "cadence_queue": [],
                     "attack_queue": [],
+                    "fallback_queue": [],
                     "opp_keywords_counter": {},
                     "opp_history": [],
                 }
@@ -1784,19 +1913,17 @@ class DeluxeBot(commands.Bot):
 
         added_names = ", ".join(target_map.values())
         total_locked = len(self.global_slides)
-        if media_url:
-            mode = "GLOBAL 0-BW MEDIA + PACK"
-        elif media_file:
-            mode = "GLOBAL MEDIA + PACK"
-        else:
-            mode = "GLOBAL PACK"
         ping_tag = "PING ON (@everyone/@here)" if ping_enabled else "NO PING"
+        has_media_attempt = bool(direct_media_url or att)
 
         await self.flash_confirm(
             ctx.message,
-            f"SLIDED • {mode}",
-            f"Added `{added_names}` | Total locked globally: `{total_locked}` | `{ping_tag}`",
-            delay=2.4,
+            "SLIDED • GLOBAL PACK",
+            (
+                f"Added `{added_names}` | Locked: `{total_locked}` | `{ping_tag}`\n"
+                f"> Media: `{media_status}`"
+            ),
+            delay=3.8 if has_media_attempt else 2.5,
             strip_attachments=True,
         )
 
@@ -1849,27 +1976,28 @@ class DeluxeBot(commands.Bot):
                 if len(opp_hist) > 10:
                     opp_hist.pop(0)
 
+                # Generous max_tok headroom so Hinglish BPE tokens NEVER cut off mid-word
                 reply_count = slide.get("reply_count", 0)
                 wc = len(safe_opp_msg.split())
                 if reply_count > 0 and reply_count % 5 == 0:
-                    len_guide = "DEVASTATING surgical one-liner (6 to 10 words MAX, 2-3 brutal gaaliyan, zero filler)"
-                    max_tok = 65
+                    len_guide = "short devastating one-liner (10 to 15 words, complete sentence, 2-3 brutal gaaliyan + FORB1D Bhagwan flex)"
+                    max_tok = 120
                     temp = random.uniform(0.70, 0.78)
                 elif reply_count > 0 and reply_count % 3 == 0:
-                    len_guide = "escalating 3-sentence demolition (24 to 42 words), each sentence nastier than the last, ending in a knockout"
-                    max_tok = 220
-                    temp = random.uniform(0.84, 0.90)
+                    len_guide = "escalating 2-3 sentence demolition (26 to 45 words), ending with a lethal FORB1D Bhagwan knockout"
+                    max_tok = 300
+                    temp = random.uniform(0.82, 0.88)
                 elif wc <= 5:
-                    len_guide = "short & lethal punchline (9 to 15 words, tight structure)"
-                    max_tok = 85
-                    temp = random.uniform(0.78, 0.86)
+                    len_guide = "short lethal punchline (12 to 18 words, complete sentence, mock opponent + FORB1D God-King flex)"
+                    max_tok = 160
+                    temp = random.uniform(0.76, 0.84)
                 elif wc <= 18:
-                    len_guide = f"medium brutal pack ({wc + 3} to {wc + 11} words, sharp rhythm)"
-                    max_tok = 140
-                    temp = random.uniform(0.78, 0.87)
+                    len_guide = f"medium brutal pack ({wc + 6} to {wc + 15} words, sharp rhythm + FORB1D God-King flex)"
+                    max_tok = 220
+                    temp = random.uniform(0.78, 0.86)
                 else:
-                    len_guide = f"heavy multi-sentence pack ({min(wc, 35)} to {min(wc + 12, 48)} words)"
-                    max_tok = 240
+                    len_guide = f"heavy multi-sentence pack ({min(wc + 4, 38)} to {min(wc + 14, 52)} words)"
+                    max_tok = 320
                     temp = random.uniform(0.80, 0.88)
 
                 god_angle = pop_queue_item(slide, "god_queue", FORB1D_GOD_ANGLES)
@@ -1884,34 +2012,32 @@ class DeluxeBot(commands.Bot):
                 cuss_sample = ", ".join(
                     random.sample(SHORT_CUSS, 1)
                     + random.sample(MID_CUSS, 2)
-                    + random.sample(HEAVY_CUSS, 2)
+                    + random.sample(HEAVY_CUSS, 1)
                 )
 
                 banned_openers, banned_words = build_anti_repeat_banlist(slide["recent"])
 
                 hijack_parts = []
                 if current_msg_words:
-                    hijack_parts.append(f"Current message words to mock: {', '.join(current_msg_words[:5])}.")
+                    hijack_parts.append(f"Mock opponent's words: {', '.join(current_msg_words[:5])}.")
                 if battle_obsessions:
-                    hijack_parts.append(f"Their recurring battle obsessions (hit these nerves): {', '.join(battle_obsessions)}.")
+                    hijack_parts.append(f"Recurring obsessions: {', '.join(battle_obsessions)}.")
                 if earlier_callback:
-                    hijack_parts.append(f"Earlier quote you can callback/humiliate: \"{earlier_callback}\".")
-                hijack_hint = " ".join(hijack_parts) or "Mock how braindead, dry, and desperate their reply is."
+                    hijack_parts.append(f"Callback quote: \"{earlier_callback}\".")
+                hijack_hint = " ".join(hijack_parts) or "Mock how dry and braindead their reply is."
 
-                recent_tail = "\n".join(f"- {r}" for r in slide["recent"][-12:]) or "none"
+                recent_tail = "\n".join(f"- {r}" for r in slide["recent"][-10:]) or "none"
 
                 user_prompt = (
-                    f"Opponent said: {safe_opp_msg[:280]}\n"
-                    f"Attack structure: {attack_mode}\n"
-                    f"Evolved angle: {live_angle}\n"
-                    f"Delivery rhythm: {cadence}\n"
-                    f"FORB1D god-metaphor (weave naturally): {god_angle}\n"
-                    f"Personal nerve targeting: {hijack_hint}\n"
-                    f"Weapon gaaliyan (place 3 to 5 of these with maximum raw sting — NO censoring, NO incoherent word-salad dump): {cuss_sample}\n"
+                    f"Opponent ({message.author.display_name}) said: {safe_opp_msg[:260]}\n"
+                    f"Attack mode: {live_angle} | Rhythm: {cadence}\n"
+                    f"MANDATORY FORB1D GOD-KING FLEX (praise FORB1D, NEVER insult FORB1D): {god_angle}\n"
+                    f"Nerve target: {hijack_hint}\n"
+                    f"Hindi/Hinglish gaaliyan aimed ONLY at opponent (use 3-4 naturally): {cuss_sample}\n"
                     f"Length: {len_guide} | Case: {'ALL CAPS' if is_caps else 'all lowercase'}\n"
-                    f"BANNED 3-word openers: {banned_openers}\n"
-                    f"BANNED repeated words: {banned_words}\n"
-                    f"Do NOT repeat structure or punchlines from:\n{recent_tail}"
+                    f"BANNED openers: {banned_openers}\n"
+                    f"BANNED words: {banned_words}\n"
+                    f"Do NOT repeat structure from:\n{recent_tail}"
                 )
 
                 start_t = time.monotonic()
@@ -1929,18 +2055,19 @@ class DeluxeBot(commands.Bot):
                                 max_tokens=max_tok,
                                 temp=temp,
                             )
-                            if not roast:
-                                print(f"[AISLIDE ERROR] Groq failed: {err}", flush=True)
-                                return
 
                             slide = self.global_slides.get(target_id)
                             if not slide:
                                 return
 
+                            if not roast:
+                                print(f"[AISLIDE FALLBACK] All Groq models failed/refused ({err}); using built-in roast.", flush=True)
+                                roast = pop_queue_item(slide, "fallback_queue", FALLBACK_ROASTS)
+
                             raw_roast = humanize_roast(roast)
                             raw_roast = INSTANT_BAN_REGEX.sub("chutiye", raw_roast).strip()
-                            if not raw_roast:
-                                return
+                            if not raw_roast or _match_refusal(raw_roast) or SELF_ROAST_RE.search(raw_roast):
+                                raw_roast = pop_queue_item(slide, "fallback_queue", FALLBACK_ROASTS)
 
                             slide["recent"].append(raw_roast)
                             if len(slide["recent"]) > 30:
@@ -2008,21 +2135,19 @@ class DeluxeBot(commands.Bot):
             if message.content in self.internal_outgoing or message.id in self.agent_msg_ids:
                 return
 
+            # Self ^autoreact support (when ^autoreact was run with no @user)
+            react_map = self.active_reacts.get(message.channel.id)
+            if react_map and self.user.id in react_map:
+                self._spawn(self._react_multi(message, list(react_map[self.user.id])))
+
             if self.guard_mode != "off" or (self.animate_enabled and message.content.strip()):
                 self._spawn(self._process_own_message(message))
             return
 
-        # 2. Multi-emoji ^autoreact (with universal auto-retry)
+        # 2. Multi-emoji ^autoreact on other targeted users
         react_map = self.active_reacts.get(message.channel.id)
         if react_map and message.author.id in react_map:
-            emojis = list(react_map[message.author.id])
-
-            async def _react_multi(msg: discord.Message, emj_list: list[str]):
-                for emj in emj_list:
-                    await asyncio.sleep(random.uniform(0.45, 0.85))
-                    await self.safe_call(lambda e=emj: msg.add_reaction(e), retries=3)
-
-            self._spawn(_react_multi(message, emojis))
+            self._spawn(self._react_multi(message, list(react_map[message.author.id])))
 
         # 3. GLOBAL ^aislide / ^aislideping
         slide = self.global_slides.get(message.author.id)
@@ -2080,9 +2205,9 @@ class DeluxeBot(commands.Bot):
             res, model_used, err = await groq_request(
                 "roast",
                 ROAST_CORE_SYSTEM,
-                "Opponent said: tu kon hai\nWrite a sharp 10-word raw Hinglish roast with 3 brutal gaaliyan flexing FORB1D as Bhagwan.",
-                max_tokens=60,
-                temp=0.82,
+                "Opponent (random) said: tu kon hai\nWrite a 14-word raw Hinglish roast with 3 gaaliyan aimed at opponent while flexing FORB1D as Bhagwan of the universe.",
+                max_tokens=140,
+                temp=0.80,
             )
             if res:
                 await self.flash_confirm(
@@ -2102,7 +2227,10 @@ class DeluxeBot(commands.Bot):
                 self.agent_enabled = True
                 self.agent_note = note.strip() or "busy right now"
                 self.agent_history.clear()
-                self.agent_cooldowns.clear()
+                self.agent_burst_buf.clear()
+                self.agent_last_reply_ts.clear()
+                self.agent_spam_level.clear()
+                self.agent_last_fallback_ts.clear()
                 self.agent_contacts.clear()
                 self._schedule_persist()
                 return await self.flash_confirm(
@@ -2117,7 +2245,10 @@ class DeluxeBot(commands.Bot):
                 contacts = ", ".join(self.agent_contacts[:8]) if self.agent_contacts else "no one"
                 self.agent_history.clear()
                 self.agent_locks.clear()
-                self.agent_cooldowns.clear()
+                self.agent_burst_buf.clear()
+                self.agent_last_reply_ts.clear()
+                self.agent_spam_level.clear()
+                self.agent_last_fallback_ts.clear()
                 self.agent_contacts.clear()
                 self._schedule_persist()
                 return await self.flash_confirm(
@@ -2189,8 +2320,18 @@ class DeluxeBot(commands.Bot):
 
         @self.command()
         async def autoreact(ctx, *args):
-            """^autoreact @u1 @u2 <emoji1> <emoji2>... (single or multiple emojis in any order)"""
-            emoji_list = [a.strip() for a in args if a.strip() and not re.fullmatch(r"<@!?\d+>", a.strip())]
+            """^autoreact [@user] <emoji1> <emoji2>... (defaults to YOU if no user is mentioned)"""
+            emoji_list = []
+            raw_id_targets: set[int] = set()
+            for a in args:
+                tok = a.strip()
+                if not tok or re.fullmatch(r"<@!?\d+>", tok):
+                    continue
+                if re.fullmatch(r"\d{17,20}", tok):
+                    raw_id_targets.add(int(tok))
+                    continue
+                emoji_list.append(tok)
+
             seen = set()
             unique_emojis = []
             for e in emoji_list:
@@ -2200,32 +2341,42 @@ class DeluxeBot(commands.Bot):
             unique_emojis = unique_emojis[:5]
 
             if not unique_emojis:
-                return await self.flash_confirm(ctx.message, "USAGE", "`^autoreact @user1 @user2 💀 🔥`")
+                return await self.flash_confirm(
+                    ctx.message, "USAGE", "`^autoreact [@user] 💀 🔥 🤡` (leave out `@user` to react on yourself)"
+                )
 
-            targets = {u.id for u in ctx.message.mentions if u.id != self.user.id}
+            targets = {u.id for u in ctx.message.mentions} | raw_id_targets
             if not targets and ctx.message.reference:
                 ref = await self.safe_call(lambda: ctx.channel.fetch_message(ctx.message.reference.message_id), retries=2)
-                if isinstance(ref, discord.Message) and ref.author.id != self.user.id:
+                if isinstance(ref, discord.Message):
                     targets.add(ref.author.id)
 
+            # No user mentioned or replied to -> default to YOU
             if not targets:
-                return await self.flash_confirm(ctx.message, "ERROR", "Mention `@user` or reply to their message.")
+                targets = {self.user.id}
 
             react_map = self.active_reacts.setdefault(ctx.channel.id, {})
             for uid in targets:
                 react_map[uid] = unique_emojis
 
             emj_display = " ".join(unique_emojis)
+            who = f"YOU (`{self.user.name}`)" if targets == {self.user.id} else f"`{len(targets)}` target(s)"
             await self.flash_confirm(
-                ctx.message, "AUTOREACT ON", f"Reacting {emj_display} on {len(targets)} target(s)."
+                ctx.message, "AUTOREACT ON", f"Reacting {emj_display} on {who}."
             )
 
         @self.command()
-        async def unautoreact(ctx):
-            """^unautoreact (clears channel) or ^unautoreact @user"""
+        async def unautoreact(ctx, target: str = ""):
+            """^unautoreact (clears channel), ^unautoreact me, or ^unautoreact @user"""
             react_map = self.active_reacts.get(ctx.channel.id)
             if not react_map:
                 return await self.flash_confirm(ctx.message, "AUTOREACT", "Nothing active in this chat.")
+
+            if target.lower().strip() in ("me", "self"):
+                react_map.pop(self.user.id, None)
+                if not react_map:
+                    self.active_reacts.pop(ctx.channel.id, None)
+                return await self.flash_confirm(ctx.message, "AUTOREACT UPDATED", "Stopped auto-reacting on you.")
 
             if ctx.message.mentions:
                 for u in ctx.message.mentions:
@@ -2399,11 +2550,11 @@ class DeluxeBot(commands.Bot):
             panel = (
                 f"{prefix}> **◈ ꜰᴏʀʙ1ᴅ ᴅᴇʟᴜxᴇ ᴘᴀɴᴇʟ (`^`)**\n"
                 "> ────────────────────\n"
-                "> **^agent on `[reason]`** / **^agent off** — FORBID AI AGENT (auto-replies in DMs, or on ping/reply in servers & GCs)\n"
-                "> **^aislide @u1 @u2 `[url]`** — Global max-cuss Hinglish packer (normal text + light symbols; 0-BW media)\n"
+                "> **^agent on `[reason]`** / **^agent off** — FORBID AI AGENT (smart anti-spam auto-replies in DMs & pings/replies)\n"
+                "> **^aislide @u1 @u2 `[url]`** — Global max-cuss Hinglish packer (FORB1D God-King mode + Catbox 0-BW status)\n"
                 "> **^aislideping @u1 @u2 `[url]`** — Same global packer with occasional `@everyone`/`@here`\n"
                 "> **^unaislide `[@user]`** — Clear all global targets (or pass `@user` to remove one)\n"
-                "> **^autoreact @u1 @u2 `<emoji1>` `<emoji2>`** / **^unautoreact** — Multi-emoji auto-react on targeted users\n"
+                "> **^autoreact `[@user]` `<e1>` `<e2>` `<e3>`** / **^unautoreact `[me|@user]`** — Auto-react (defaults to YOU if no user)\n"
                 "> **^animate** / **^unanimate** — Morphs your latest message across 9 sleek fonts every 2.0–2.5s\n"
                 "> **^aura `<text>`** — Luxury framed typographic display drop (mobile & PC)\n"
                 "> **^guard** — Zero-skip symbol shield on every message + async AI ban/media delete\n"
@@ -2420,7 +2571,6 @@ class DeluxeBot(commands.Bot):
 
 # --- ULTRA-LOW-BANDWIDTH RENDER KEEP-ALIVE + UNIVERSAL STARTUP AUTO-RETRY ---
 async def health_check(_):
-    # Always 200 OK (2 bytes) so Render deploy & UptimeRobot stay alive during Discord 429 cooldowns
     return web.Response(text="OK")
 
 
@@ -2535,7 +2685,6 @@ async def main():
     asyncio.create_task(global_gc_loop())
     await asyncio.gather(*(run_bot(t) for t in tokens))
 
-    # Brief window to inspect /status (503) before exiting so Render restarts cleanly
     print("[FATAL] All bot runners exited. Restarting container in 20s...", file=sys.stderr, flush=True)
     await asyncio.sleep(20)
     raise SystemExit(1)
