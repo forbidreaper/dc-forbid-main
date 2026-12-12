@@ -960,6 +960,8 @@ class DeluxeBot(commands.Bot):
         self.bg_tasks: set[asyncio.Task] = set()
         self.rate_limit_until: float = 0.0
         self.last_error: str = "none"
+        self.last_dispatch_ts: float = time.monotonic()
+        self._force_reconnect: bool = False
 
         # GLOBAL cross-server slide registry (isolated per token to prevent multi-alt spam flags)
         self.global_slides: dict[int, dict] = {}
@@ -1008,6 +1010,7 @@ class DeluxeBot(commands.Bot):
     async def process_commands(self, message: discord.Message):
         if not self.user or message.author.id != self.user.id:
             return
+        print(f"[CMD] {message.content[:60]} (ch={message.channel.id})", flush=True)
         await super().process_commands(message)
 
     # --- TRACKED BACKGROUND TASK SPAWNER & CLEAN SHUTDOWN ---
@@ -1031,11 +1034,12 @@ class DeluxeBot(commands.Bot):
             self.keep_online_loop.cancel()
         if self.animate_task and not self.animate_task.done():
             self.animate_task.cancel()
-        for t in list(self.bg_tasks):
-            if not t.done():
-                t.cancel()
-        if self.bg_tasks:
-            await asyncio.gather(*self.bg_tasks, return_exceptions=True)
+        me = asyncio.current_task()
+        to_cancel = [t for t in list(self.bg_tasks) if t is not me and not t.done()]
+        for t in to_cancel:
+            t.cancel()
+        if to_cancel:
+            await asyncio.gather(*to_cancel, return_exceptions=True)
         self.bg_tasks.clear()
         if self.user:
             BOT_STATUS["ready_ids"].discard(self.user.id)
@@ -1175,6 +1179,7 @@ class DeluxeBot(commands.Bot):
                 return result if result is not None else True
             except discord.HTTPException as e:
                 if e.status in (400, 401, 403, 404):
+                    print(f"[DISCORD HTTP {e.status}] {getattr(e, 'text', '')[:140]}", flush=True)
                     return None
                 if e.status == 429:
                     wait = _extract_retry_after(e, attempt) + random.uniform(0.25, 0.75)
@@ -1375,6 +1380,28 @@ class DeluxeBot(commands.Bot):
             )
 
     # --- GATEWAY EVENTS ---
+
+    async def on_socket_event_type(self, event_type: str):
+        if event_type not in ("RESUMED", "READY"):
+            self.last_dispatch_ts = time.monotonic()
+
+    async def _resubscribe_guilds(self):
+        for g in list(self.guilds):
+            sub = getattr(g, "subscribe", None)
+            if callable(sub):
+                try:
+                    await sub()
+                except Exception:
+                    pass
+                await asyncio.sleep(0.5)
+
+    async def _check_zombie_resume(self, resumed_at: float):
+        await asyncio.sleep(90)
+        if not self.is_closed() and self.guilds and self.last_dispatch_ts < resumed_at:
+            print("[WATCHDOG] Zombie RESUME detected (0 events in 90s) — forcing fresh login...", flush=True)
+            self._force_reconnect = True
+            await self.close()
+            
     async def on_ready(self):
         await self.safe_call(lambda: self.change_presence(status=discord.Status.dnd), retries=2)
 
@@ -1417,6 +1444,9 @@ class DeluxeBot(commands.Bot):
         await self.safe_call(lambda: self.change_presence(status=discord.Status.dnd), retries=2)
         if self.vc_target and self._vc_attempts < 8:
             await self.join_vc_raw(*self.vc_target)
+        self._spawn(self._resubscribe_guilds())
+        self._spawn(self._check_zombie_resume(time.monotonic()))
+            
 
     async def on_voice_state_update(self, member, before, after):
         """Capped exponential-backoff VC auto-rejoin (max 8 tries)."""
@@ -2701,6 +2731,10 @@ async def run_bot(token: str):
         bot = DeluxeBot()
         try:
             await bot.start(token)
+            if bot._force_reconnect:
+                print("[WATCHDOG] Reconnecting with fresh IDENTIFY session in 10s...", flush=True)
+                await asyncio.sleep(10)
+                continue
             return
         except discord.LoginFailure as e:
             BOT_STATUS["last_error"] = f"LoginFailure: {str(e)[:120]}"
