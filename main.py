@@ -1377,12 +1377,15 @@ class DeluxeBot(commands.Bot):
             raise
 
     async def join_vc_raw(self, guild_id: int | None, channel_id: int | None):
-        """Raw Gateway Opcode 4: 24/7 VC connection with minimal bandwidth & RAM."""
+        """Raw Gateway Opcode 4: 24/7 VC connection directly over WebSocket."""
         if self.ws:
-            await self.safe_call(
-                lambda: self.ws.voice_state(guild_id, channel_id, self_mute=True, self_deaf=True),
-                retries=2,
-            )
+            try:
+                await asyncio.wait_for(
+                    self.ws.voice_state(guild_id, channel_id, self_mute=True, self_deaf=True),
+                    timeout=10.0,
+                )
+            except Exception as e:
+                print(f"[VC SEND WARN] {type(e).__name__}: {e}", flush=True)
 
     # --- GATEWAY EVENTS ---
 
@@ -1447,14 +1450,16 @@ class DeluxeBot(commands.Bot):
         self._sync_status_counters()
         print(f"[RESUMED] {uname} reconnected at {ts}", flush=True)
         await self.safe_call(lambda: self.change_presence(status=discord.Status.dnd), retries=2)
-        if self.vc_target and self._vc_attempts < 8:
+        if self.vc_target:
+        self._vc_attempts = 0
+        await self.join_vc_raw(*self.vc_target)
             await self.join_vc_raw(*self.vc_target)
         self._spawn(self._resubscribe_guilds())
         self._spawn(self._check_zombie_resume(time.monotonic()))
             
 
     async def on_voice_state_update(self, member, before, after):
-        """Capped exponential-backoff VC auto-rejoin (max 8 tries)."""
+        """Permanent capped-backoff VC auto-rejoin (only cleared by ^unvc)."""
         if not self.vc_target or not self.user or member.id != self.user.id:
             return
         guild_id, target_ch_id = self.vc_target
@@ -1466,18 +1471,10 @@ class DeluxeBot(commands.Bot):
         if self._vc_rejoining or not self.ws:
             return
 
-        if self._vc_attempts >= 8:
-            print(f"[VC] Gave up rejoining {target_ch_id} after 8 attempts (kicked/no access).", flush=True)
-            self.vc_target = None
-            self._vc_attempts = 0
-            self._spawn(self.save_vc_state_note(None))
-            self._schedule_persist()
-            return
-
         self._vc_rejoining = True
         try:
             self._vc_attempts += 1
-            delay = min(2.5 * (1.5 ** (self._vc_attempts - 1)), 90.0)
+            delay = min(3.0 * (1.5 ** min(self._vc_attempts - 1, 8)), 60.0)
             await asyncio.sleep(delay)
             if self.vc_target == (guild_id, target_ch_id) and self.ws:
                 await self.join_vc_raw(guild_id, target_ch_id)
@@ -1541,11 +1538,19 @@ class DeluxeBot(commands.Bot):
         self._sync_status_counters()
         print(f"[CMD ERROR] {ctx.command}: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
 
-    @tasks.loop(minutes=15)
+    @tasks.loop(minutes=5)
     async def keep_online_loop(self):
         """Refreshes red DND status and prunes stale cooldown, lock, history, and typing caches."""
         try:
             if self.is_ready():
+            await self.safe_call(lambda: self.change_presence(status=discord.Status.dnd), retries=2)
+            if self.vc_target:
+                g_id, c_id = self.vc_target
+                guild = self.get_guild(g_id) if g_id else None
+                me = guild.me if guild else None
+                in_vc = bool(me and me.voice and me.voice.channel and me.voice.channel.id == c_id)
+                if guild is None or not in_vc:
+                    await self.join_vc_raw(g_id, c_id)
                 await self.safe_call(lambda: self.change_presence(status=discord.Status.dnd), retries=2)
 
             now = time.time()
