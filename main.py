@@ -1550,7 +1550,6 @@ class DeluxeBot(commands.Bot):
                     in_vc = bool(me and me.voice and me.voice.channel and me.voice.channel.id == c_id)
                     if guild is None or not in_vc:
                         await self.join_vc_raw(g_id, c_id)
-                await self.safe_call(lambda: self.change_presence(status=discord.Status.dnd), retries=2)
 
             now = time.time()
             for key in [k for k, ts in self.agent_last_reply_ts.items() if now - ts > 300]:
