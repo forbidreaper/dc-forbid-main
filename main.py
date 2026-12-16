@@ -1451,8 +1451,7 @@ class DeluxeBot(commands.Bot):
         print(f"[RESUMED] {uname} reconnected at {ts}", flush=True)
         await self.safe_call(lambda: self.change_presence(status=discord.Status.dnd), retries=2)
         if self.vc_target:
-        self._vc_attempts = 0
-        await self.join_vc_raw(*self.vc_target)
+            self._vc_attempts = 0
             await self.join_vc_raw(*self.vc_target)
         self._spawn(self._resubscribe_guilds())
         self._spawn(self._check_zombie_resume(time.monotonic()))
@@ -1543,14 +1542,14 @@ class DeluxeBot(commands.Bot):
         """Refreshes red DND status and prunes stale cooldown, lock, history, and typing caches."""
         try:
             if self.is_ready():
-            await self.safe_call(lambda: self.change_presence(status=discord.Status.dnd), retries=2)
-            if self.vc_target:
-                g_id, c_id = self.vc_target
-                guild = self.get_guild(g_id) if g_id else None
-                me = guild.me if guild else None
-                in_vc = bool(me and me.voice and me.voice.channel and me.voice.channel.id == c_id)
-                if guild is None or not in_vc:
-                    await self.join_vc_raw(g_id, c_id)
+                await self.safe_call(lambda: self.change_presence(status=discord.Status.dnd), retries=2)
+                if self.vc_target:
+                    g_id, c_id = self.vc_target
+                    guild = self.get_guild(g_id) if g_id else None
+                    me = guild.me if guild else None
+                    in_vc = bool(me and me.voice and me.voice.channel and me.voice.channel.id == c_id)
+                    if guild is None or not in_vc:
+                        await self.join_vc_raw(g_id, c_id)
                 await self.safe_call(lambda: self.change_presence(status=discord.Status.dnd), retries=2)
 
             now = time.time()
