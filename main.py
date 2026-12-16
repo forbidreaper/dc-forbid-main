@@ -3,6 +3,7 @@ import gc
 import inspect
 import io
 import json
+import logging
 import os
 import random
 import re
@@ -1175,7 +1176,7 @@ class DeluxeBot(commands.Bot):
         for attempt in range(retries):
             await self.wait_rate_limit()
             try:
-                result = await coro_factory()
+                result = await asyncio.wait_for(coro_factory(), timeout=12.0)
                 return result if result is not None else True
             except discord.HTTPException as e:
                 if e.status in (400, 401, 403, 404):
@@ -1183,6 +1184,7 @@ class DeluxeBot(commands.Bot):
                     return None
                 if e.status == 429:
                     wait = _extract_retry_after(e, attempt) + random.uniform(0.25, 0.75)
+                    print(f"[DISCORD 429] Sleeping {wait:.1f}s (try {attempt + 1}/{retries})", flush=True)
                     if wait >= 5.0:
                         self.rate_limit_until = max(self.rate_limit_until, time.monotonic() + wait)
                         self.last_error = f"429 cooldown ({wait:.0f}s) — auto-retrying"
@@ -1192,11 +1194,14 @@ class DeluxeBot(commands.Bot):
                         await asyncio.sleep(wait)
                         continue
                     return None
-                if e.status >= 500 and attempt < retries - 1:
-                    await asyncio.sleep(1.5 * (attempt + 1))
-                    continue
+                if e.status >= 500:
+                    print(f"[DISCORD HTTP {e.status}] Server error (try {attempt + 1}/{retries})", flush=True)
+                    if attempt < retries - 1:
+                        await asyncio.sleep(1.5 * (attempt + 1))
+                        continue
                 return None
-            except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
+                print(f"[DISCORD NET ERR] {type(e).__name__}: {e} (try {attempt + 1}/{retries})", flush=True)
                 if attempt < retries - 1:
                     await asyncio.sleep(1.5 * (attempt + 1))
                     continue
@@ -2783,6 +2788,8 @@ async def run_bot(token: str):
 
 async def main():
     global http_session, sync_lock
+    logging.basicConfig(level=logging.WARNING, stream=sys.stdout, format="[%(name)s] %(levelname)s: %(message)s")
+    logging.getLogger("discord.http").setLevel(logging.WARNING)
     sync_lock = asyncio.Lock()
     connector = aiohttp.TCPConnector(
         limit=50,
