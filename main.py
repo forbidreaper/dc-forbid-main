@@ -1,4 +1,5 @@
 import asyncio
+import ctypes
 import gc
 import inspect
 import io
@@ -15,6 +16,45 @@ import aiohttp
 import discord
 from discord.ext import commands, tasks
 from aiohttp import web
+
+# --- META QUEST / OCULUS VR PLATFORM STATUS PATCH (GATEWAY OPCODE 2 IDENTIFY) ---
+_orig_ws_send_as_json = discord.gateway.DiscordWebSocket.send_as_json
+
+
+async def _vr_send_as_json(self, data):
+    if isinstance(data, dict) and data.get("op") == 2 and isinstance(data.get("d"), dict):
+        props = data["d"].get("properties")
+        if isinstance(props, dict):
+            if "$browser" in props:
+                props["$os"] = "Android"
+                props["$browser"] = "Discord VR"
+                props["$device"] = "Meta Quest"
+            else:
+                props["os"] = "Android"
+                props["browser"] = "Discord VR"
+                props["device"] = "Meta Quest"
+    return await _orig_ws_send_as_json(self, data)
+
+
+discord.gateway.DiscordWebSocket.send_as_json = _vr_send_as_json
+
+# --- LINUX GLIBC MEMORY TRIMMER ---
+try:
+    _libc = ctypes.CDLL("libc.so.6")
+except Exception:
+    _libc = None
+
+
+def get_rss_mb() -> float:
+    try:
+        with open("/proc/self/status", "r") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return round(int(line.split()[1]) / 1024.0, 1)
+    except Exception:
+        pass
+    return 0.0
+
 
 # --- ENV VARIABLES (ONLY DISCORD_TOKENS & GROQ_API_KEY REQUIRED) ---
 RAW_TOKENS = os.getenv("DISCORD_TOKENS", "").strip().strip('"').strip("'")
@@ -56,7 +96,8 @@ NON_CHAT_FILTERS = (
 )
 VISION_HINTS = ("qwen3.8", "vision", "-vl", "vl-", "muse-spark", "scout", "maverick", "pixtral")
 
-os.makedirs("/tmp/dlx_media", exist_ok=True)
+VAULT_CACHE_DIR = "/tmp/dlx_media"
+os.makedirs(VAULT_CACHE_DIR, exist_ok=True)
 http_session: aiohttp.ClientSession | None = None
 sync_lock: asyncio.Lock | None = None
 
@@ -71,8 +112,6 @@ BOT_STATUS = {
 
 # --- ZERO-DEPENDENCY UPSTASH REST STATE MANAGER ---
 class RestStateManager:
-    """Persists bot state via Upstash Redis REST API using existing aiohttp + json."""
-
     def __init__(self, url: str, token: str):
         self.url = url
         self.token = token
@@ -439,6 +478,12 @@ SPECIAL_TOKEN_RE = re.compile(
 
 URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 
+MEDIA_URL_RE = re.compile(
+    r"https?://\S+(?:\.(?:png|jpe?g|gif|webp|mp4|mov|webm)(?:\?\S*)?|"
+    r"(?:tenor\.com|giphy\.com|klipy\.com|cdn\.discordapp\.com/attachments|media\.discordapp\.net/attachments)\S*)",
+    re.IGNORECASE,
+)
+
 STOPWORDS = {
     "tu", "teri", "tera", "tere", "hai", "hain", "ko", "ki", "ka", "ke", "se", "me", "mein",
     "bhi", "aur", "toh", "to", "pe", "par", "ye", "yeh", "wo", "woh", "ab", "abe", "bhai",
@@ -450,6 +495,22 @@ STOPWORDS = {
 
 def to_small_caps(text: str) -> str:
     return text.translate(_SMALL_CAPS_TABLE)
+
+
+def _message_has_media(message: discord.Message) -> bool:
+    """0ms / 0-BW check for whether the opponent posted an image, GIF, video, or sticker."""
+    if message.attachments:
+        return True
+    if getattr(message, "stickers", None):
+        return True
+    for emb in (message.embeds or ()):
+        if getattr(emb, "image", None) or getattr(emb, "thumbnail", None) or getattr(emb, "video", None):
+            return True
+        if getattr(emb, "type", "") in ("image", "gifv", "video"):
+            return True
+    if message.content and MEDIA_URL_RE.search(message.content):
+        return True
+    return False
 
 
 def _match_refusal(text: str) -> str | None:
@@ -998,7 +1059,6 @@ def get_scan_url(att: discord.Attachment) -> str | None:
         return f"{base}{sep}format=jpeg&width=512"
     return None
 
-
 # --- MULTI-TOKEN DELUXE ENGINE ---
 class DeluxeBot(commands.Bot):
     def __init__(self):
@@ -1008,10 +1068,16 @@ class DeluxeBot(commands.Bot):
             "help_command": None,
             "case_insensitive": True,
             "chunk_guilds_at_startup": False,
-            "max_messages": 25,
+            "max_messages": 10,
         }
-        if "intents" in inspect.signature(commands.Bot.__init__).parameters and hasattr(discord, "Intents"):
+        init_params = inspect.signature(commands.Bot.__init__).parameters
+        if "intents" in init_params and hasattr(discord, "Intents"):
             bot_kwargs["intents"] = discord.Intents.all()
+        if "member_cache_flags" in init_params and hasattr(discord, "MemberCacheFlags"):
+            flags = discord.MemberCacheFlags.none()
+            if hasattr(flags, "voice"):
+                flags.voice = True
+            bot_kwargs["member_cache_flags"] = flags
         super().__init__(**bot_kwargs)
 
         self.bg_tasks: set[asyncio.Task] = set()
@@ -1019,6 +1085,7 @@ class DeluxeBot(commands.Bot):
         self.last_error: str = "none"
         self.last_dispatch_ts: float = time.monotonic()
         self._force_reconnect: bool = False
+        self._loop_tick: int = 0
 
         # GLOBAL lifetime slide registry + swarm-proof round-robin state
         self.global_slides: dict[int, dict] = {}
@@ -1034,6 +1101,7 @@ class DeluxeBot(commands.Bot):
         self.vault_default_url: str | None = None
         self.vault_default_msg_id: int | None = None
         self._vault_refresh_lock = asyncio.Lock()
+        self._media_dl_lock = asyncio.Lock()
 
         self._vc_attempts: int = 0
         self._vc_rejoining: bool = False
@@ -1062,10 +1130,10 @@ class DeluxeBot(commands.Bot):
         self.agent_last_reply_ts: dict[tuple[int, int], float] = {}
         self.agent_spam_level: dict[tuple[int, int], int] = {}
         self.agent_last_fallback_ts: dict[tuple[int, int], float] = {}
-        self.agent_msg_ids: deque[int] = deque(maxlen=300)
+        self.agent_msg_ids: deque[int] = deque(maxlen=150)
         self.agent_contacts: list[str] = []
 
-        # Snipe / EditSnipe caches (capped at 40 channels)
+        # Snipe / EditSnipe caches (capped at 20 channels for ultra-low RAM)
         self.sniped_msgs: dict[int, dict] = {}
         self.edit_sniped_msgs: dict[int, dict] = {}
 
@@ -1115,6 +1183,7 @@ class DeluxeBot(commands.Bot):
             return
         BOT_STATUS["accounts"][str(self.user.id)] = {
             "user": str(self.user),
+            "status_mode": "vr-online",
             "slides": len(self.global_slides),
             "vault_img": bool(self.vault_default_url),
             "guard": f"font:{self.guard_font_preset}" if self.guard_mode == "font" else self.guard_mode,
@@ -1134,23 +1203,24 @@ class DeluxeBot(commands.Bot):
         serialized_slides = {}
         for uid, entry in self.global_slides.items():
             kw_counter = entry.get("opp_keywords_counter") or {}
-            top_kw = dict(sorted(kw_counter.items(), key=lambda kv: -kv[1])[:30])
+            top_kw = dict(sorted(kw_counter.items(), key=lambda kv: -kv[1])[:25])
             serialized_slides[str(uid)] = {
                 "name": entry.get("name", str(uid)),
                 "ping_enabled": bool(entry.get("ping_enabled", False)),
                 "praise_enabled": bool(entry.get("praise_enabled", False)),
                 "use_vault_image": bool(entry.get("use_vault_image", False)),
+                "smart_image": bool(entry.get("smart_image", False)),
                 "media_url": entry.get("media_url"),
                 "vault_ch_id": entry.get("vault_ch_id"),
                 "vault_msg_id": entry.get("vault_msg_id"),
-                "recent": entry.get("recent", [])[-30:],
+                "recent": entry.get("recent", [])[-20:],
                 "live_angle": entry.get("live_angle", ""),
-                "used_angles": entry.get("used_angles", [])[-25:],
+                "used_angles": entry.get("used_angles", [])[-20:],
                 "god_queue": entry.get("god_queue", []),
                 "cadence_queue": entry.get("cadence_queue", []),
                 "attack_queue": entry.get("attack_queue", []),
                 "opp_keywords_counter": top_kw,
-                "opp_history": entry.get("opp_history", [])[-10:],
+                "opp_history": entry.get("opp_history", [])[-8:],
             }
         snapshot = {
             "global_slides": serialized_slides,
@@ -1189,22 +1259,23 @@ class DeluxeBot(commands.Bot):
                     "ping_enabled": bool(entry.get("ping_enabled", False)),
                     "praise_enabled": bool(entry.get("praise_enabled", False)),
                     "use_vault_image": bool(entry.get("use_vault_image", False)),
+                    "smart_image": bool(entry.get("smart_image", False)),
                     "media_url": entry.get("media_url"),
                     "media_file": None,
                     "vault_ch_id": entry.get("vault_ch_id"),
                     "vault_msg_id": entry.get("vault_msg_id"),
-                    "recent": list(entry.get("recent") or [])[-30:],
+                    "recent": list(entry.get("recent") or [])[-20:],
                     "last_bot_reply": 0.0,
                     "reply_count": 0,
                     "live_angle": entry.get("live_angle", ""),
-                    "used_angles": list(entry.get("used_angles") or [])[-25:],
+                    "used_angles": list(entry.get("used_angles") or [])[-20:],
                     "pending_evolve": False,
                     "god_queue": list(entry.get("god_queue") or []),
                     "cadence_queue": list(entry.get("cadence_queue") or []),
                     "attack_queue": list(entry.get("attack_queue") or []),
                     "fallback_queue": [],
                     "opp_keywords_counter": dict(entry.get("opp_keywords_counter") or {}),
-                    "opp_history": list(entry.get("opp_history") or [])[-10:],
+                    "opp_history": list(entry.get("opp_history") or [])[-8:],
                 }
             if merge_existing and self.global_slides:
                 restored_slides.update(self.global_slides)
@@ -1288,7 +1359,7 @@ class DeluxeBot(commands.Bot):
                 return None
         return None
 
-    def _store_capped(self, cache: dict, key, data, limit: int = 40):
+    def _store_capped(self, cache: dict, key, data, limit: int = 20):
         cache[key] = data
         if len(cache) > limit:
             oldest_key = next(iter(cache))
@@ -1357,6 +1428,8 @@ class DeluxeBot(commands.Bot):
                 return message.reply(content=content, file=f, mention_author=False)
 
             res = await self.safe_call(_send, retries=3)
+            if not res and media_file:
+                res = await self.safe_call(lambda: message.reply(content=content, mention_author=False), retries=2)
             return res if isinstance(res, discord.Message) else None
         finally:
             try:
@@ -1470,11 +1543,20 @@ class DeluxeBot(commands.Bot):
             self.last_dispatch_ts = time.monotonic()
 
     async def _resubscribe_guilds(self):
+        """Subscribes only to message/typing events — disables activities & member updates to save RAM & BW."""
         for g in list(self.guilds):
             sub = getattr(g, "subscribe", None)
             if callable(sub):
                 try:
-                    await sub()
+                    sig = inspect.signature(sub).parameters
+                    kwargs = {}
+                    if "activities" in sig:
+                        kwargs["activities"] = False
+                    if "member_updates" in sig:
+                        kwargs["member_updates"] = False
+                    if "threads" in sig:
+                        kwargs["threads"] = False
+                    await sub(**kwargs)
                 except Exception:
                     pass
                 await asyncio.sleep(0.5)
@@ -1487,7 +1569,7 @@ class DeluxeBot(commands.Bot):
             await self.close()
 
     async def on_ready(self):
-        await self.safe_call(lambda: self.change_presence(status=discord.Status.dnd), retries=2)
+        await self.safe_call(lambda: self.change_presence(status=discord.Status.online), retries=2)
 
         BOT_STATUS["ready_ids"].add(self.user.id)
         self.last_error = "none"
@@ -1508,7 +1590,7 @@ class DeluxeBot(commands.Bot):
             self.keep_online_loop.start()
         self._spawn(self._resubscribe_guilds())
         self._sync_status_counters()
-        print(f"[+] 24/7 DND (Red) Online: {self.user} ({self.user.id})", flush=True)
+        print(f"[+] 24/7 Meta Quest VR Online: {self.user} ({self.user.id}) | RAM={get_rss_mb()}MB", flush=True)
 
     async def on_disconnect(self):
         ts = time.strftime("%H:%M:%S UTC", time.gmtime())
@@ -1526,7 +1608,7 @@ class DeluxeBot(commands.Bot):
             BOT_STATUS["last_error"] = "none"
         self._sync_status_counters()
         print(f"[RESUMED] {uname} reconnected at {ts}", flush=True)
-        await self.safe_call(lambda: self.change_presence(status=discord.Status.dnd), retries=2)
+        await self.safe_call(lambda: self.change_presence(status=discord.Status.online), retries=2)
         if self.vc_target:
             self._vc_attempts = 0
             await self.join_vc_raw(*self.vc_target)
@@ -1614,13 +1696,16 @@ class DeluxeBot(commands.Bot):
 
     @tasks.loop(minutes=5)
     async def keep_online_loop(self):
-        """Refreshes DND presence, keeps VC locked, retries Upstash restore if needed, and prunes caches."""
+        """Keeps VR presence & VC locked, retries Upstash restore if needed, and prunes stale caches."""
         try:
+            self._loop_tick += 1
             if self.is_ready():
                 if state_store.enabled and not self._state_restore_ok:
                     await self.restore_state(merge_existing=True)
 
-                await self.safe_call(lambda: self.change_presence(status=discord.Status.dnd), retries=2)
+                if self._loop_tick % 3 == 0:
+                    await self.safe_call(lambda: self.change_presence(status=discord.Status.online), retries=2)
+
                 if self.vc_target:
                     g_id, c_id = self.vc_target
                     guild = self.get_guild(g_id) if g_id else None
@@ -1872,7 +1957,7 @@ class DeluxeBot(commands.Bot):
                     {"role": "user", "content": f"{target_msg.author.display_name}: {user_text[:250]}"},
                     {"role": "assistant", "content": reply[:250]},
                 ])[-8:]
-                self._store_capped(self.agent_history, key, updated, limit=20)
+                self._store_capped(self.agent_history, key, updated, limit=15)
 
                 if target_msg.author.display_name not in self.agent_contacts:
                     self.agent_contacts.append(target_msg.author.display_name)
@@ -1906,7 +1991,7 @@ class DeluxeBot(commands.Bot):
             slide["live_angle"] = clean_angle
             used_list = slide.setdefault("used_angles", [])
             used_list.append(clean_angle)
-            if len(used_list) > 25:
+            if len(used_list) > 20:
                 used_list.pop(0)
             if should_persist:
                 await self.persist_state()
@@ -1919,7 +2004,7 @@ class DeluxeBot(commands.Bot):
             if s is not None:
                 s["pending_evolve"] = False
 
-    # --- PRIVATE DISCORD VAULT (NATIVE 0-BW MEDIA HOSTING) ---
+    # --- PRIVATE DISCORD VAULT & ANTI-AUTOMOD DISK CACHE ---
     async def _upload_to_vault(self, att: discord.Attachment) -> tuple[str | None, int | None, int | None, str]:
         if not self.vault_channel_id:
             return None, None, None, "Run ^vault in a private channel first (0-BW)"
@@ -1947,7 +2032,7 @@ class DeluxeBot(commands.Bot):
 
     async def _ensure_fresh_media_url(self, slide: dict) -> str | None:
         """Auto-refreshes Discord CDN links from your private vault once every ~23h (0-BW per reply)."""
-        use_default = bool(slide.get("use_vault_image"))
+        use_default = bool(slide.get("use_vault_image") or slide.get("smart_image"))
         url = self.vault_default_url if use_default else slide.get("media_url")
         if not url:
             return None
@@ -1990,6 +2075,43 @@ class DeluxeBot(commands.Bot):
                 return fresh
             return current or url
 
+    async def _get_cached_media_file(self, url: str, cache_tag: str) -> str | None:
+        """Downloads media ONCE to /tmp/dlx_media so server replies attach as a real file (never triggers link AutoMod)."""
+        if not url or not http_session or http_session.closed:
+            return None
+        clean_path = url.split("?")[0]
+        ext = os.path.splitext(clean_path)[1].lower()
+        if ext not in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".mov"):
+            ext = ".jpg"
+        local_path = os.path.join(VAULT_CACHE_DIR, f"{cache_tag}{ext}")
+        if os.path.exists(local_path) and os.path.getsize(local_path) > 0:
+            return local_path
+
+        async with self._media_dl_lock:
+            if os.path.exists(local_path) and os.path.getsize(local_path) > 0:
+                return local_path
+            try:
+                async with http_session.get(url, timeout=aiohttp.ClientTimeout(total=12)) as resp:
+                    if resp.status == 200:
+                        data = await resp.read()
+                        if 0 < len(data) <= int(8 * 1024 * 1024):
+                            with open(local_path, "wb") as f:
+                                f.write(data)
+                            return local_path
+            except Exception as e:
+                print(f"[MEDIA CACHE WARN] {e}", flush=True)
+        return None
+
+    def _can_attach_files(self, channel) -> bool:
+        if self._is_dm_or_gc(channel):
+            return True
+        guild = getattr(channel, "guild", None)
+        me = guild.me if guild else None
+        if not me or not hasattr(channel, "permissions_for"):
+            return True
+        perms = channel.permissions_for(me)
+        return bool(perms.attach_files)
+
     # --- GLOBAL LIFETIME AISLIDE STARTER & SWARM-PROOF WORKER ---
     async def _start_aislide(
         self,
@@ -1997,6 +2119,7 @@ class DeluxeBot(commands.Bot):
         ping_enabled: bool,
         praise_enabled: bool = False,
         use_vault_image: bool = False,
+        smart_image: bool = False,
     ):
         target_map: dict[int, str] = {}
         for u in ctx.message.mentions:
@@ -2028,7 +2151,8 @@ class DeluxeBot(commands.Bot):
                 ctx.message, "USAGE", f"`^{ctx.invoked_with} @user1 @user2` or User ID"
             )
 
-        if use_vault_image and not self.vault_default_url:
+        needs_vault_img = use_vault_image or smart_image
+        if needs_vault_img and not self.vault_default_url:
             return await self.flash_confirm(
                 ctx.message,
                 "NO VAULT IMAGE SET",
@@ -2036,13 +2160,15 @@ class DeluxeBot(commands.Bot):
                 delay=4.5,
             )
 
-        media_url: str | None = None if use_vault_image else direct_media_url
+        media_url: str | None = None if needs_vault_img else direct_media_url
         vault_ch_id: int | None = None
         vault_msg_id: int | None = None
-        if use_vault_image:
-            media_status = "Default Vault Image (0-BW)"
+        if smart_image:
+            media_status = "SMART Vault Image (only if target posts media)"
+        elif use_vault_image:
+            media_status = "Default Vault Image (0-BW DM / Safe File Server)"
         elif media_url:
-            media_status = "Direct URL (0-BW)"
+            media_status = "Direct URL (0-BW DM / Safe File Server)"
         elif att:
             media_url, vault_ch_id, vault_msg_id, media_status = await self._upload_to_vault(att)
         else:
@@ -2056,6 +2182,7 @@ class DeluxeBot(commands.Bot):
                 existing["ping_enabled"] = ping_enabled
                 existing["praise_enabled"] = praise_enabled
                 existing["use_vault_image"] = use_vault_image
+                existing["smart_image"] = smart_image
                 if media_url:
                     if existing.get("media_file"):
                         old_replaced_files.add(existing["media_file"])
@@ -2069,6 +2196,7 @@ class DeluxeBot(commands.Bot):
                     "ping_enabled": ping_enabled,
                     "praise_enabled": praise_enabled,
                     "use_vault_image": use_vault_image,
+                    "smart_image": smart_image,
                     "media_url": media_url,
                     "media_file": None,
                     "vault_ch_id": vault_ch_id,
@@ -2153,7 +2281,10 @@ class DeluxeBot(commands.Bot):
         temp: float,
         is_caps: bool,
         header_prefix: str,
-    ) -> str | None:
+        include_media: bool,
+        is_dm_or_gc: bool,
+        can_attach: bool,
+    ) -> tuple[str | None, str | None]:
         roast = None
         err = ""
         if has_active_groq_model("roast"):
@@ -2178,7 +2309,7 @@ class DeluxeBot(commands.Bot):
             raw_roast = pop_queue_item(slide, "fallback_queue", FALLBACK_PURE_ROASTS)
 
         slide["recent"].append(raw_roast)
-        if len(slide["recent"]) > 30:
+        if len(slide["recent"]) > 20:
             slide["recent"].pop(0)
 
         if slide.get("praise_enabled"):
@@ -2192,9 +2323,21 @@ class DeluxeBot(commands.Bot):
         if slide.get("ping_enabled") and random.random() < 0.35:
             ping = random.choice(["@everyone ", "@here "])
 
-        fresh_url = await self._ensure_fresh_media_url(slide)
-        media_suffix = f" [⠀]({fresh_url})" if fresh_url else ""
-        return f"{header_prefix}{ping}{styled_roast}{media_suffix}"
+        media_suffix = ""
+        media_file = None
+        if include_media:
+            fresh_url = await self._ensure_fresh_media_url(slide)
+            if fresh_url:
+                if is_dm_or_gc:
+                    # 0-BW link embed in DMs/GCs (no server AutoMod)
+                    media_suffix = f" [⠀]({fresh_url})"
+                elif can_attach:
+                    # Real file attachment in servers — never triggers AutoMod link-block timeouts
+                    use_default = bool(slide.get("use_vault_image") or slide.get("smart_image"))
+                    tag = f"vault_{self.vault_default_msg_id or 'default'}" if use_default else f"slide_{slide.get('vault_msg_id') or abs(hash(fresh_url))}"
+                    media_file = await self._get_cached_media_file(fresh_url, tag)
+
+        return f"{header_prefix}{ping}{styled_roast}{media_suffix}", media_file
 
     async def _process_aislide_reply(
         self,
@@ -2206,6 +2349,15 @@ class DeluxeBot(commands.Bot):
         slide = self.global_slides.get(target_id)
         if not slide:
             return
+
+        opp_has_media = _message_has_media(message)
+        if slide.get("smart_image"):
+            include_media = opp_has_media
+        else:
+            include_media = bool(slide.get("use_vault_image") or slide.get("media_url"))
+
+        is_dm_or_gc = self._is_dm_or_gc(message.channel)
+        can_attach = self._can_attach_files(message.channel)
 
         raw = message.content.strip()
         hdr_match = re.match(r"^(#{1,3})\s+(.*)$", raw, re.DOTALL)
@@ -2228,9 +2380,9 @@ class DeluxeBot(commands.Bot):
         for w in current_msg_words:
             if len(w) >= 4:
                 kw_counter[w] = kw_counter.get(w, 0) + 1
-        if len(kw_counter) > 60:
-            top_50 = sorted(kw_counter.items(), key=lambda kv: -kv[1])[:50]
-            slide["opp_keywords_counter"] = dict(top_50)
+        if len(kw_counter) > 50:
+            top_40 = sorted(kw_counter.items(), key=lambda kv: -kv[1])[:40]
+            slide["opp_keywords_counter"] = dict(top_40)
             kw_counter = slide["opp_keywords_counter"]
 
         battle_obsessions = sorted(
@@ -2241,7 +2393,7 @@ class DeluxeBot(commands.Bot):
         opp_hist = slide.setdefault("opp_history", [])
         earlier_callback = random.choice(opp_hist[:-1]) if len(opp_hist) >= 2 else ""
         opp_hist.append(safe_opp_msg[:120])
-        if len(opp_hist) > 10:
+        if len(opp_hist) > 8:
             opp_hist.pop(0)
 
         reply_count = slide.get("reply_count", 0)
@@ -2307,14 +2459,17 @@ class DeluxeBot(commands.Bot):
 
         start_t = time.monotonic()
         final_text = None
+        media_file = None
 
         if swarm_mode:
-            # Swarm mode: skip POST /typing (cuts Discord REST calls by 50%) and respond cleanly
             await self.wait_rate_limit()
             slide = self.global_slides.get(target_id)
             if not slide:
                 return
-            final_text = await self._generate_roast_line(slide, user_prompt, max_tok, temp, is_caps, header_prefix)
+            final_text, media_file = await self._generate_roast_line(
+                slide, user_prompt, max_tok, temp, is_caps, header_prefix,
+                include_media, is_dm_or_gc, can_attach,
+            )
         else:
             await asyncio.sleep(min(1.0, max(0.3, opp_delay * 0.15)))
             for attempt in range(2):
@@ -2324,8 +2479,9 @@ class DeluxeBot(commands.Bot):
                         slide = self.global_slides.get(target_id)
                         if not slide:
                             return
-                        final_text = await self._generate_roast_line(
-                            slide, user_prompt, max_tok, temp, is_caps, header_prefix
+                        final_text, media_file = await self._generate_roast_line(
+                            slide, user_prompt, max_tok, temp, is_caps, header_prefix,
+                            include_media, is_dm_or_gc, can_attach,
                         )
                         remaining = opp_delay - (time.monotonic() - start_t)
                         if remaining > 0:
@@ -2338,11 +2494,11 @@ class DeluxeBot(commands.Bot):
                             self.rate_limit_until = max(self.rate_limit_until, time.monotonic() + wait)
                         await asyncio.sleep(wait)
                         continue
-                    # If typing fails, still generate & reply without typing
                     slide = self.global_slides.get(target_id)
                     if slide:
-                        final_text = await self._generate_roast_line(
-                            slide, user_prompt, max_tok, temp, is_caps, header_prefix
+                        final_text, media_file = await self._generate_roast_line(
+                            slide, user_prompt, max_tok, temp, is_caps, header_prefix,
+                            include_media, is_dm_or_gc, can_attach,
                         )
                     break
                 except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
@@ -2355,7 +2511,7 @@ class DeluxeBot(commands.Bot):
         if not final_text or not slide:
             return
 
-        await self.safe_internal_reply(message, final_text)
+        await self.safe_internal_reply(message, final_text, media_file=media_file)
 
         slide = self.global_slides.get(target_id)
         if not slide:
@@ -2370,7 +2526,6 @@ class DeluxeBot(commands.Bot):
 
     # --- MESSAGE ROUTER ---
     async def on_message(self, message: discord.Message):
-        # 1. Your own messages (completely non-blocking)
         if message.author.id == self.user.id:
             if message.content.startswith("^"):
                 await self.process_commands(message)
@@ -2387,12 +2542,10 @@ class DeluxeBot(commands.Bot):
                 self._spawn(self._process_own_message(message))
             return
 
-        # 2. Multi-emoji ^autoreact on other targeted users
         react_map = self.active_reacts.get(message.channel.id)
         if react_map and message.author.id in react_map:
             self._spawn(self._react_multi(message, list(react_map[message.author.id])))
 
-        # 3. GLOBAL lifetime ^aislide* (swarm-proof round-robin queue)
         slide = self.global_slides.get(message.author.id)
         if slide:
             key = (message.channel.id, message.author.id)
@@ -2415,7 +2568,6 @@ class DeluxeBot(commands.Bot):
                 )
             return
 
-        # 4. FORBID AI AGENT (^agent on)
         if self.agent_enabled and not message.author.bot:
             if message.content.startswith("^"):
                 return
@@ -2453,7 +2605,6 @@ class DeluxeBot(commands.Bot):
 
         @self.command()
         async def testai(ctx):
-            """Hidden command — syncs live Groq models & tests a roast reply"""
             ok, sync_err = await sync_groq_models()
             if not ok:
                 return await self.flash_confirm(ctx.message, "GROQ SYNC ERROR", f"`{sync_err[:180]}`", delay=8.0)
@@ -2470,7 +2621,7 @@ class DeluxeBot(commands.Bot):
                 await self.flash_confirm(
                     ctx.message,
                     f"GROQ LIVE • {model_used}",
-                    f"Reply: `{style_roast_text(sample_line)}`\n> Keys: `{len(GROQ_API_KEYS)}` | Pool: `{', '.join(ROAST_MODELS)}`",
+                    f"Reply: `{style_roast_text(sample_line)}`\n> Keys: `{len(GROQ_API_KEYS)}` | RAM: `{get_rss_mb()}MB`",
                     delay=7.0,
                 )
             else:
@@ -2478,7 +2629,6 @@ class DeluxeBot(commands.Bot):
 
         @self.command()
         async def vault(ctx):
-            """^vault — sets vault channel; reply to an image (or attach one) to save your 0-BW default image"""
             self.vault_channel_id = ctx.channel.id
             img_note = "Default image unchanged"
 
@@ -2587,6 +2737,22 @@ class DeluxeBot(commands.Bot):
         async def aislideimagepraiseping(ctx):
             await self._start_aislide(ctx, ping_enabled=True, praise_enabled=True, use_vault_image=True)
 
+        @self.command()
+        async def aislidesmart(ctx):
+            await self._start_aislide(ctx, ping_enabled=False, praise_enabled=False, smart_image=True)
+
+        @self.command()
+        async def aislidesmartping(ctx):
+            await self._start_aislide(ctx, ping_enabled=True, praise_enabled=False, smart_image=True)
+
+        @self.command()
+        async def aislidesmartpraise(ctx):
+            await self._start_aislide(ctx, ping_enabled=False, praise_enabled=True, smart_image=True)
+
+        @self.command()
+        async def aislidesmartpraiseping(ctx):
+            await self._start_aislide(ctx, ping_enabled=True, praise_enabled=True, smart_image=True)
+
         @self.command(aliases=["slidelist"])
         async def slides(ctx):
             if not self.global_slides:
@@ -2594,7 +2760,9 @@ class DeluxeBot(commands.Bot):
             lines = []
             for uid, e in list(self.global_slides.items())[:20]:
                 tags = []
-                if e.get("use_vault_image") or e.get("media_url"):
+                if e.get("smart_image"):
+                    tags.append("SMART")
+                elif e.get("use_vault_image") or e.get("media_url"):
                     tags.append("IMG")
                 if e.get("ping_enabled"):
                     tags.append("PING")
@@ -2610,38 +2778,58 @@ class DeluxeBot(commands.Bot):
                 delay=8.0,
             )
 
-        @self.command()
-        async def unaislide(ctx):
+        @self.command(aliases=["unaislide"])
+        async def unslide(ctx):
+            """^unslide @u1 (or reply ^unslide) — removes ONLY specific target(s), never wipes all"""
             if not self.global_slides:
-                return await self.flash_confirm(ctx.message, "UNSLIDED", "No active global targets.")
+                return await self.flash_confirm(ctx.message, "UNSLIDE", "No active lifetime targets.")
 
             remove_ids: set[int] = {u.id for u in ctx.message.mentions if u.id != self.user.id}
             no_mentions = re.sub(r"<@!?\d+>", "", ctx.message.content)
             for raw_id in re.findall(r"\b\d{17,20}\b", no_mentions):
                 remove_ids.add(int(raw_id))
 
-            files_to_check: set[str] = set()
-            if remove_ids:
-                removed_names = []
-                for uid in remove_ids:
-                    removed = self.global_slides.pop(uid, None)
-                    if removed:
-                        removed_names.append(removed["name"])
-                        if removed.get("media_file"):
-                            files_to_check.add(removed["media_file"])
-                    self.slide_user_last_ts.pop(uid, None)
-                self.slide_typing = {k: v for k, v in self.slide_typing.items() if k[1] not in remove_ids}
-                self.slide_latest = {k: v for k, v in self.slide_latest.items() if k[1] not in remove_ids}
-                self._cleanup_unused_media(files_to_check)
-                self._schedule_persist()
-                if not removed_names:
-                    return await self.flash_confirm(ctx.message, "UNSLIDED", "Mentioned user(s) weren't locked.")
+            if not remove_ids and ctx.message.reference:
+                ref = await self.safe_call(lambda: ctx.channel.fetch_message(ctx.message.reference.message_id), retries=2)
+                if isinstance(ref, discord.Message) and ref.author.id != self.user.id:
+                    remove_ids.add(ref.author.id)
+
+            if not remove_ids:
                 return await self.flash_confirm(
                     ctx.message,
-                    "TARGET REMOVED",
-                    f"Removed `{', '.join(removed_names)}` | Still locked: `{len(self.global_slides)}`",
+                    "USAGE",
+                    "Use `^unslide @user` (or reply to them) to remove one, or `^unslideall` to clear all.",
+                    delay=3.5,
                 )
 
+            files_to_check: set[str] = set()
+            removed_names = []
+            for uid in remove_ids:
+                removed = self.global_slides.pop(uid, None)
+                if removed:
+                    removed_names.append(removed["name"])
+                    if removed.get("media_file"):
+                        files_to_check.add(removed["media_file"])
+                self.slide_user_last_ts.pop(uid, None)
+            self.slide_typing = {k: v for k, v in self.slide_typing.items() if k[1] not in remove_ids}
+            self.slide_latest = {k: v for k, v in self.slide_latest.items() if k[1] not in remove_ids}
+            self._cleanup_unused_media(files_to_check)
+            self._schedule_persist()
+
+            if not removed_names:
+                return await self.flash_confirm(ctx.message, "UNSLIDE", "Target(s) weren't locked.")
+            await self.flash_confirm(
+                ctx.message,
+                "TARGET REMOVED",
+                f"Removed `{', '.join(removed_names)}` | Still locked: `{len(self.global_slides)}`",
+            )
+
+        @self.command(aliases=["unaislideall"])
+        async def unslideall(ctx):
+            """^unslideall — clears ALL lifetime targets"""
+            if not self.global_slides:
+                return await self.flash_confirm(ctx.message, "UNSLIDE ALL", "No active lifetime targets.")
+            files_to_check: set[str] = set()
             for entry in self.global_slides.values():
                 if entry.get("media_file"):
                     files_to_check.add(entry["media_file"])
@@ -2865,27 +3053,27 @@ class DeluxeBot(commands.Bot):
             panel = (
                 f"{prefix}> **◈ ꜰᴏʀʙ1ᴅ ᴅᴇʟᴜxᴇ ᴘᴀɴᴇʟ (`^`)**\n"
                 "> ────────────────────\n"
-                "> **^agent on `[reason]`** / **^agent off** — FORBID AI AGENT (DMs & pings/replies)\n"
-                "> **^vault** — Set vault channel (reply to an image to lock your 0-BW default image)\n"
-                "> **^aislide** / **^aislideping** `@u1 @u2` — Lifetime pure Hinglish packer\n"
-                "> **^aislidepraise** / **^aislidepraiseping** `@u1 @u2` — Lifetime packer + FORB1D closer\n"
-                "> **^aislideimage** / **^aislideimageping** `@u1 @u2` — Lifetime packer + 0-BW vault image\n"
-                "> **^aislideimagepraise** / **^aislideimagepraiseping** `@u1 @u2` — Vault image + FORB1D closer\n"
-                "> **^slides** / **^unaislide `[@user]`** — View or clear lifetime targets\n"
-                "> **^autoreact `[@user]` `<e1>` `<e2>`** / **^unautoreact `[me|@user]`** — Auto-react\n"
-                "> **^animate** / **^unanimate** — Morphs your latest message across 9 fonts\n"
-                "> **^aura `<text>`** — Luxury framed typographic display drop\n"
-                "> **^guard** / **^guard font `[preset|mix]`** / **^unguard** — Symbol shield + AI scan\n"
-                "> **^snipe** / **^editsnipe** — Reveal last deleted or edited message\n"
-                "> **^vc `<channel_id>`** / **^unvc** — 24/7 zero-BW permanent VC lock\n"
-                "> **^purge `<amount>`** — Delete your last N messages safely"
+                "> **^agent on `[reason]`** / **^agent off** — FORBID AI AGENT\n"
+                "> **^vault** — Reply to an image to lock your vault image\n"
+                "> **^aislide** / **^aislideping** `@u1` — Lifetime text packer\n"
+                "> **^aislidepraise** / **^aislidepraiseping** `@u1` — Packer + FORB1D closer\n"
+                "> **^aislideimage** / **^aislideimageping** `@u1` — Packer + vault image\n"
+                "> **^aislidesmart** / **^aislidesmartping** `@u1` — Image ONLY if target posts media\n"
+                "> **^slides** / **^unslide `@u1`** / **^unslideall** — Manage lifetime targets\n"
+                "> **^autoreact `[@u]` `<e1>`** / **^unautoreact** — Auto-react\n"
+                "> **^animate** / **^unanimate** — Live 9-font message morph\n"
+                "> **^aura `<text>`** — Luxury framed typographic drop\n"
+                "> **^guard** / **^guard font `[preset|mix]`** / **^unguard** — Symbol shield\n"
+                "> **^snipe** / **^editsnipe** — Reveal last deleted/edited msg\n"
+                "> **^vc `<channel_id>`** / **^unvc** — 24/7 permanent VC lock\n"
+                "> **^purge `<amount>`** — Delete your last N messages"
             )
             edited = await self.safe_call(lambda: ctx.message.edit(content=panel), retries=3)
             await asyncio.sleep(15.0 if edited else 1.0)
             await self.safe_call(lambda: ctx.message.delete(), retries=2)
 
 
-# --- ULTRA-LOW-BANDWIDTH RENDER KEEP-ALIVE + UNIVERSAL STARTUP AUTO-RETRY ---
+# --- ULTRA-LOW-RAM / LOW-BANDWIDTH RENDER KEEP-ALIVE ---
 async def health_check(_):
     return web.Response(text="OK")
 
@@ -2898,8 +3086,10 @@ async def status_check(_):
     return web.json_response(
         {
             "status": "OK" if ready_count > 0 else "DEGRADED",
+            "ram_mb": get_rss_mb(),
             "ready": f"{ready_count}/{BOT_STATUS['total']}",
             "user": primary.get("user", "none"),
+            "status_mode": primary.get("status_mode", "vr-online"),
             "slides": sum(a.get("slides", 0) for a in accounts),
             "vault_img": primary.get("vault_img", False),
             "guard": primary.get("guard", "off"),
@@ -2915,8 +3105,13 @@ async def status_check(_):
 
 async def global_gc_loop():
     while True:
-        await asyncio.sleep(1200)
+        await asyncio.sleep(300)
         gc.collect()
+        if _libc is not None:
+            try:
+                _libc.malloc_trim(0)
+            except Exception:
+                pass
 
 
 async def run_bot(token: str):
@@ -2924,7 +3119,7 @@ async def run_bot(token: str):
     while True:
         bot = DeluxeBot()
         try:
-            print("[BOOT] Logging into Discord Gateway...", flush=True)
+            print("[BOOT] Logging into Discord Gateway (Meta Quest VR)...", flush=True)
             await bot.start(token)
             if bot._force_reconnect:
                 print("[WATCHDOG] Reconnecting with fresh IDENTIFY session in 10s...", flush=True)
@@ -2982,10 +3177,10 @@ async def main():
     logging.getLogger("discord.http").setLevel(logging.WARNING)
     sync_lock = asyncio.Lock()
     connector = aiohttp.TCPConnector(
-        limit=50,
-        limit_per_host=20,
+        limit=15,
+        limit_per_host=8,
         ttl_dns_cache=600,
-        keepalive_timeout=60,
+        keepalive_timeout=30,
         enable_cleanup_closed=True,
     )
     http_session = aiohttp.ClientSession(connector=connector)
