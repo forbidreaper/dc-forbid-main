@@ -17,26 +17,48 @@ import discord
 from discord.ext import commands, tasks
 from aiohttp import web
 
-# --- META QUEST / OCULUS VR PLATFORM STATUS PATCH (GATEWAY OPCODE 2 IDENTIFY) ---
+# --- PLATFORM / STATUS IDENTIFY PATCH (DESKTOP OR META QUEST VR) ---
 _orig_ws_send_as_json = discord.gateway.DiscordWebSocket.send_as_json
+TOKEN_PLATFORM: dict[str, str] = {}
 
 
-async def _vr_send_as_json(self, data):
+async def _custom_send_as_json(self, data):
     if isinstance(data, dict) and data.get("op") == 2 and isinstance(data.get("d"), dict):
-        props = data["d"].get("properties")
-        if isinstance(props, dict):
-            if "$browser" in props:
-                props["$os"] = "Android"
-                props["$browser"] = "Discord VR"
-                props["$device"] = "Meta Quest"
-            else:
-                props["os"] = "Android"
-                props["browser"] = "Discord VR"
-                props["device"] = "Meta Quest"
+        conn = getattr(self, "_connection", None)
+        platform = getattr(conn, "_dlx_platform", "desktop")
+        desired_status = getattr(conn, "_dlx_status", "dnd")
+
+        if platform == "vr":
+            props = data["d"].get("properties")
+            if isinstance(props, dict):
+                if "$browser" in props:
+                    data["d"]["properties"] = {
+                        "$os": "Android",
+                        "$browser": "Discord VR",
+                        "$device": "Meta Quest",
+                    }
+                else:
+                    data["d"]["properties"] = {
+                        "os": "Android",
+                        "browser": "Discord VR",
+                        "device": "Meta Quest",
+                    }
+            desired_status = "online"
+
+        pres = data["d"].get("presence")
+        if isinstance(pres, dict):
+            pres["status"] = desired_status
+        else:
+            data["d"]["presence"] = {
+                "status": desired_status,
+                "since": 0,
+                "activities": [],
+                "afk": False,
+            }
     return await _orig_ws_send_as_json(self, data)
 
 
-discord.gateway.DiscordWebSocket.send_as_json = _vr_send_as_json
+discord.gateway.DiscordWebSocket.send_as_json = _custom_send_as_json
 
 # --- LINUX GLIBC MEMORY TRIMMER ---
 try:
@@ -89,6 +111,7 @@ ROAST_MODELS: list[str] = []
 GUARD_MODELS: list[str] = []
 VISION_MODEL: str = ""
 GROQ_COOLDOWN_UNTIL: dict[tuple[int, str], float] = {}
+GROQ_KEY_DEAD_UNTIL: dict[int, float] = {}
 
 NON_CHAT_FILTERS = (
     "whisper", "tts", "playai", "orpheus", "guard", "safeguard",
@@ -108,6 +131,16 @@ BOT_STATUS = {
     "persistence": "upstash-rest" if (UPSTASH_REST_URL and UPSTASH_REST_TOKEN) else "note-fallback",
     "last_error": "connecting...",
 }
+
+
+def _park_groq_key(key_idx: int, duration: float = 86400.0, reason: str = "restricted"):
+    GROQ_KEY_DEAD_UNTIL[key_idx] = max(GROQ_KEY_DEAD_UNTIL.get(key_idx, 0.0), time.monotonic() + duration)
+    print(f"[GROQ KEY PARKED] Key #{key_idx + 1} parked for {duration:.0f}s ({reason})", flush=True)
+
+
+def _is_groq_key_dead(key_idx: int, now: float | None = None) -> bool:
+    t = time.monotonic() if now is None else now
+    return t < GROQ_KEY_DEAD_UNTIL.get(key_idx, 0.0)
 
 
 # --- ZERO-DEPENDENCY UPSTASH REST STATE MANAGER ---
@@ -770,6 +803,8 @@ def has_active_groq_model(mode: str = "roast") -> bool:
     now = time.monotonic()
     for model in models:
         for ki in range(len(GROQ_API_KEYS)):
+            if _is_groq_key_dead(ki, now):
+                continue
             if now >= GROQ_COOLDOWN_UNTIL.get((ki, model), 0.0):
                 return True
     return False
@@ -788,8 +823,11 @@ async def sync_groq_models() -> tuple[bool, str]:
     async with sync_lock:
         last_err = "Unknown sync error"
         all_ids: list[str] = []
+        now = time.monotonic()
 
         for key_idx, api_key in enumerate(GROQ_API_KEYS):
+            if _is_groq_key_dead(key_idx, now):
+                continue
             headers = {**GROQ_BASE_HEADERS, "Authorization": f"Bearer {api_key}"}
             for attempt in range(2):
                 try:
@@ -808,6 +846,9 @@ async def sync_groq_models() -> tuple[bool, str]:
                             break
                         body = (await resp.text())[:200].replace("\n", " ")
                         last_err = f"HTTP {resp.status} listing models (key #{key_idx + 1}): {body}"
+                        if resp.status == 401 or (resp.status == 400 and "organization_restricted" in body):
+                            _park_groq_key(key_idx, 86400.0, reason=f"HTTP {resp.status}")
+                            break
                         print(f"[GROQ SYNC ERROR] {last_err}", flush=True)
                         if resp.status in (429, 500, 502, 503, 504) and attempt == 0:
                             await asyncio.sleep(1.5)
@@ -866,8 +907,9 @@ async def sync_groq_models() -> tuple[bool, str]:
         vision_list = [mid for mid in chat_models if any(v in mid.lower() for v in VISION_HINTS)]
         VISION_MODEL = vision_list[0] if vision_list else ""
 
+        alive_keys = sum(1 for ki in range(len(GROQ_API_KEYS)) if not _is_groq_key_dead(ki))
         print(
-            f"[GROQ SYNC OK] Keys={len(GROQ_API_KEYS)} | Primary={ROAST_MODELS} | "
+            f"[GROQ SYNC OK] AliveKeys={alive_keys}/{len(GROQ_API_KEYS)} | Primary={ROAST_MODELS} | "
             f"Fast={GUARD_MODELS} | Vision={VISION_MODEL or 'None'}",
             flush=True,
         )
@@ -924,6 +966,8 @@ async def groq_chat_messages(
 
     for model in models:
         for key_idx, api_key in enumerate(GROQ_API_KEYS):
+            if _is_groq_key_dead(key_idx, now):
+                continue
             if now < GROQ_COOLDOWN_UNTIL.get((key_idx, model), 0.0):
                 continue
 
@@ -960,8 +1004,10 @@ async def groq_chat_messages(
                             body = (await resp.text())[:220].replace("\n", " ")
                             last_err = f"HTTP {resp.status} ({model}#k{key_idx + 1}): {body}"
                             if resp.status == 401:
-                                GROQ_COOLDOWN_UNTIL[(key_idx, model)] = time.monotonic() + 86400.0
-                                print(f"[GROQ 401] Key #{key_idx + 1} invalid", flush=True)
+                                _park_groq_key(key_idx, 86400.0, reason="401 invalid")
+                                break
+                            if resp.status == 400 and "organization_restricted" in body:
+                                _park_groq_key(key_idx, 86400.0, reason="organization_restricted")
                                 break
                             if resp.status == 429:
                                 cd = _parse_groq_retry_secs(body)
@@ -1024,6 +1070,8 @@ async def groq_vision_unsafe(image_url: str, caption: str = "") -> bool:
     now = time.monotonic()
 
     for key_idx, api_key in enumerate(GROQ_API_KEYS):
+        if _is_groq_key_dead(key_idx, now):
+            continue
         if now < GROQ_COOLDOWN_UNTIL.get((key_idx, VISION_MODEL), 0.0):
             continue
         headers = {**GROQ_BASE_HEADERS, "Authorization": f"Bearer {api_key}"}
@@ -1038,8 +1086,11 @@ async def groq_vision_unsafe(image_url: str, caption: str = "") -> bool:
                     data = await resp.json()
                     raw = (data["choices"][0]["message"].get("content") or "").strip().upper()
                     return "UNSAFE" in raw
+                body = (await resp.text())[:200]
+                if resp.status == 401 or (resp.status == 400 and "organization_restricted" in body):
+                    _park_groq_key(key_idx, 86400.0, reason=f"vision HTTP {resp.status}")
+                    continue
                 if resp.status == 429:
-                    body = (await resp.text())[:200]
                     cd = _parse_groq_retry_secs(body)
                     GROQ_COOLDOWN_UNTIL[(key_idx, VISION_MODEL)] = time.monotonic() + cd
                     continue
@@ -1059,9 +1110,10 @@ def get_scan_url(att: discord.Attachment) -> str | None:
         return f"{base}{sep}format=jpeg&width=512"
     return None
 
+
 # --- MULTI-TOKEN DELUXE ENGINE ---
 class DeluxeBot(commands.Bot):
-    def __init__(self):
+    def __init__(self, token_ref: str = "", platform: str = "desktop", initial_status: str = "dnd"):
         bot_kwargs: dict = {
             "command_prefix": "^",
             "self_bot": True,
@@ -1080,11 +1132,18 @@ class DeluxeBot(commands.Bot):
             bot_kwargs["member_cache_flags"] = flags
         super().__init__(**bot_kwargs)
 
+        self._token_ref: str = token_ref
+        self._identified_platform: str = platform
+        self.status_mode: str = "vr" if platform == "vr" else initial_status
+        self._connection._dlx_platform = platform
+        self._connection._dlx_status = "online" if self.status_mode in ("online", "vr") else "dnd"
+
         self.bg_tasks: set[asyncio.Task] = set()
         self.rate_limit_until: float = 0.0
         self.last_error: str = "none"
         self.last_dispatch_ts: float = time.monotonic()
         self._force_reconnect: bool = False
+        self._reconnect_delay: float = 10.0
         self._loop_tick: int = 0
 
         # GLOBAL lifetime slide registry + swarm-proof round-robin state
@@ -1145,6 +1204,46 @@ class DeluxeBot(commands.Bot):
         print(f"[CMD] {message.content[:60]} (ch={message.channel.id})", flush=True)
         await super().process_commands(message)
 
+    # --- GATEWAY-ONLY PRESENCE HELPER (ZERO REST CALLS / NO 401 ON BOOT) ---
+    async def _apply_presence(self):
+        st = discord.Status.online if self.status_mode in ("online", "vr") else discord.Status.dnd
+        self._connection._dlx_status = "online" if st == discord.Status.online else "dnd"
+        try:
+            sig = inspect.signature(self.change_presence).parameters
+            if "edit_settings" in sig:
+                await asyncio.wait_for(self.change_presence(status=st, edit_settings=False), timeout=10.0)
+            else:
+                await asyncio.wait_for(self.change_presence(status=st), timeout=10.0)
+        except Exception as e:
+            print(f"[PRESENCE WARN] {type(e).__name__}: {e}", flush=True)
+
+    # --- ACCOUNT-SAFE PERMISSION CHECKS (STOPS 403 SPAM IN MUTED/LOCKED CHANNELS) ---
+    def _can_send_in(self, channel) -> bool:
+        if self._is_dm_or_gc(channel):
+            return True
+        guild = getattr(channel, "guild", None)
+        me = guild.me if guild else None
+        if not me or not hasattr(channel, "permissions_for"):
+            return True
+        if callable(getattr(me, "is_timed_out", None)) and me.is_timed_out():
+            return False
+        perms = channel.permissions_for(me)
+        if isinstance(channel, discord.Thread):
+            return bool(perms.send_messages_in_threads)
+        return bool(perms.send_messages)
+
+    def _can_react_in(self, channel) -> bool:
+        if self._is_dm_or_gc(channel):
+            return True
+        guild = getattr(channel, "guild", None)
+        me = guild.me if guild else None
+        if not me or not hasattr(channel, "permissions_for"):
+            return True
+        if callable(getattr(me, "is_timed_out", None)) and me.is_timed_out():
+            return False
+        perms = channel.permissions_for(me)
+        return bool(perms.add_reactions)
+
     # --- TRACKED BACKGROUND TASK SPAWNER & CLEAN SHUTDOWN ---
     def _spawn(self, coro) -> asyncio.Task:
         task = asyncio.create_task(coro)
@@ -1183,7 +1282,8 @@ class DeluxeBot(commands.Bot):
             return
         BOT_STATUS["accounts"][str(self.user.id)] = {
             "user": str(self.user),
-            "status_mode": "vr-online",
+            "status_mode": self.status_mode,
+            "platform": self._identified_platform,
             "slides": len(self.global_slides),
             "vault_img": bool(self.vault_default_url),
             "guard": f"font:{self.guard_font_preset}" if self.guard_mode == "font" else self.guard_mode,
@@ -1233,6 +1333,7 @@ class DeluxeBot(commands.Bot):
             "agent_enabled": self.agent_enabled,
             "agent_note": self.agent_note,
             "animate_enabled": self.animate_enabled,
+            "status_mode": self.status_mode,
         }
         await state_store.save(f"state:{self.user.id}", snapshot)
 
@@ -1295,6 +1396,9 @@ class DeluxeBot(commands.Bot):
                 self.agent_enabled = bool(loaded.get("agent_enabled", False))
                 self.agent_note = str(loaded.get("agent_note") or "busy right now")
                 self.animate_enabled = bool(loaded.get("animate_enabled", False))
+                sm = loaded.get("status_mode", "dnd")
+                if sm in ("dnd", "online", "vr"):
+                    self.status_mode = sm
 
             if not (merge_existing and self.vault_channel_id):
                 self.vault_channel_id = loaded.get("vault_channel_id")
@@ -1303,9 +1407,9 @@ class DeluxeBot(commands.Bot):
                 self.vault_default_msg_id = loaded.get("vault_default_msg_id")
 
             print(
-                f"[STATE RESTORED] slides={len(self.global_slides)} guard={self.guard_mode} "
-                f"agent={self.agent_enabled} vc={self.vc_target} vault={self.vault_channel_id} "
-                f"vault_img={bool(self.vault_default_url)}",
+                f"[STATE RESTORED] slides={len(self.global_slides)} status={self.status_mode} "
+                f"guard={self.guard_mode} agent={self.agent_enabled} vc={self.vc_target} "
+                f"vault={self.vault_channel_id} vault_img={bool(self.vault_default_url)}",
                 flush=True,
             )
             if merge_existing:
@@ -1421,6 +1525,8 @@ class DeluxeBot(commands.Bot):
         content: str,
         media_file: str | None = None,
     ) -> discord.Message | None:
+        if not self._can_send_in(message.channel):
+            return None
         self.internal_outgoing[content] = self.internal_outgoing.get(content, 0) + 1
         try:
             def _send():
@@ -1428,7 +1534,7 @@ class DeluxeBot(commands.Bot):
                 return message.reply(content=content, file=f, mention_author=False)
 
             res = await self.safe_call(_send, retries=3)
-            if not res and media_file:
+            if not res and media_file and self._can_send_in(message.channel):
                 res = await self.safe_call(lambda: message.reply(content=content, mention_author=False), retries=2)
             return res if isinstance(res, discord.Message) else None
         finally:
@@ -1566,11 +1672,10 @@ class DeluxeBot(commands.Bot):
         if not self.is_closed() and self.guilds and self.last_dispatch_ts < resumed_at:
             print("[WATCHDOG] Zombie RESUME detected (0 events in 90s) — forcing fresh login...", flush=True)
             self._force_reconnect = True
+            self._reconnect_delay = 10.0
             await self.close()
 
     async def on_ready(self):
-        await self.safe_call(lambda: self.change_presence(status=discord.Status.online), retries=2)
-
         BOT_STATUS["ready_ids"].add(self.user.id)
         self.last_error = "none"
         if len(BOT_STATUS["ready_ids"]) >= BOT_STATUS["total"]:
@@ -1579,6 +1684,22 @@ class DeluxeBot(commands.Bot):
         if not self._state_loaded:
             self._state_loaded = True
             await self.restore_state()
+
+        # If restored status_mode requires a different IDENTIFY platform (desktop vs vr), switch cleanly once
+        needed_platform = "vr" if self.status_mode == "vr" else "desktop"
+        if needed_platform != self._identified_platform and self._token_ref:
+            print(
+                f"[STATUS SYNC] Re-identifying platform {self._identified_platform} -> {needed_platform} "
+                f"(mode={self.status_mode})...",
+                flush=True,
+            )
+            TOKEN_PLATFORM[self._token_ref] = needed_platform
+            self._force_reconnect = True
+            self._reconnect_delay = 2.0
+            await self.close()
+            return
+
+        await self._apply_presence()
 
         if self.vc_target:
             self._vc_attempts = 0
@@ -1590,7 +1711,11 @@ class DeluxeBot(commands.Bot):
             self.keep_online_loop.start()
         self._spawn(self._resubscribe_guilds())
         self._sync_status_counters()
-        print(f"[+] 24/7 Meta Quest VR Online: {self.user} ({self.user.id}) | RAM={get_rss_mb()}MB", flush=True)
+        print(
+            f"[+] 24/7 Online [{self.status_mode.upper()}/{self._identified_platform}]: "
+            f"{self.user} ({self.user.id}) | RAM={get_rss_mb()}MB",
+            flush=True,
+        )
 
     async def on_disconnect(self):
         ts = time.strftime("%H:%M:%S UTC", time.gmtime())
@@ -1608,7 +1733,7 @@ class DeluxeBot(commands.Bot):
             BOT_STATUS["last_error"] = "none"
         self._sync_status_counters()
         print(f"[RESUMED] {uname} reconnected at {ts}", flush=True)
-        await self.safe_call(lambda: self.change_presence(status=discord.Status.online), retries=2)
+        await self._apply_presence()
         if self.vc_target:
             self._vc_attempts = 0
             await self.join_vc_raw(*self.vc_target)
@@ -1696,7 +1821,7 @@ class DeluxeBot(commands.Bot):
 
     @tasks.loop(minutes=5)
     async def keep_online_loop(self):
-        """Keeps VR presence & VC locked, retries Upstash restore if needed, and prunes stale caches."""
+        """Keeps presence & VC locked, retries Upstash restore if needed, and prunes stale caches."""
         try:
             self._loop_tick += 1
             if self.is_ready():
@@ -1704,7 +1829,7 @@ class DeluxeBot(commands.Bot):
                     await self.restore_state(merge_existing=True)
 
                 if self._loop_tick % 3 == 0:
-                    await self.safe_call(lambda: self.change_presence(status=discord.Status.online), retries=2)
+                    await self._apply_presence()
 
                 if self.vc_target:
                     g_id, c_id = self.vc_target
@@ -1800,6 +1925,8 @@ class DeluxeBot(commands.Bot):
             )
 
     async def _react_multi(self, msg: discord.Message, emj_list: list[str]):
+        if not self._can_react_in(msg.channel):
+            return
         for emj in emj_list:
             await asyncio.sleep(random.uniform(0.45, 0.85))
             await self.safe_call(lambda e=emj: msg.add_reaction(e), retries=3)
@@ -1807,6 +1934,8 @@ class DeluxeBot(commands.Bot):
     # --- FORBID AI AGENT WORKER ---
     async def _maybe_handle_agent_swipe(self, message: discord.Message):
         if not self.agent_enabled or not message.reference or not message.reference.message_id:
+            return
+        if not self._can_send_in(message.channel):
             return
         ref = await self.safe_call(
             lambda: message.channel.fetch_message(message.reference.message_id),
@@ -1816,6 +1945,8 @@ class DeluxeBot(commands.Bot):
             await self._process_agent_reply(message)
 
     async def _process_agent_reply(self, message: discord.Message):
+        if not self._can_send_in(message.channel):
+            return
         key = (message.channel.id, message.author.id)
         now = time.time()
         is_dm = isinstance(message.channel, discord.DMChannel) or (
@@ -1860,6 +1991,8 @@ class DeluxeBot(commands.Bot):
                 if not burst_items:
                     break
                 target_msg = self.agent_latest_msg.get(key, message)
+                if not self._can_send_in(target_msg.channel):
+                    return
 
                 deduped = list(dict.fromkeys(burst_items))
                 user_text = " | ".join(deduped)[:420]
@@ -2260,6 +2393,9 @@ class DeluxeBot(commands.Bot):
                 target_id = key[1]
                 self.slide_latest.pop(key, None)
 
+                if not self._can_send_in(msg.channel):
+                    continue
+
                 ch_gap = (2.1 if swarm_mode else 1.2) - (time.monotonic() - self.slide_ch_last_ts.get(ch_id, 0.0))
                 user_gap = (4.5 if swarm_mode else 1.2) - (time.monotonic() - self.slide_user_last_ts.get(target_id, 0.0))
                 pace_wait = max(ch_gap, user_gap)
@@ -2329,10 +2465,8 @@ class DeluxeBot(commands.Bot):
             fresh_url = await self._ensure_fresh_media_url(slide)
             if fresh_url:
                 if is_dm_or_gc:
-                    # 0-BW link embed in DMs/GCs (no server AutoMod)
                     media_suffix = f" [⠀]({fresh_url})"
                 elif can_attach:
-                    # Real file attachment in servers — never triggers AutoMod link-block timeouts
                     use_default = bool(slide.get("use_vault_image") or slide.get("smart_image"))
                     tag = f"vault_{self.vault_default_msg_id or 'default'}" if use_default else f"slide_{slide.get('vault_msg_id') or abs(hash(fresh_url))}"
                     media_file = await self._get_cached_media_file(fresh_url, tag)
@@ -2347,7 +2481,7 @@ class DeluxeBot(commands.Bot):
         swarm_mode: bool = False,
     ):
         slide = self.global_slides.get(target_id)
-        if not slide:
+        if not slide or not self._can_send_in(message.channel):
             return
 
         opp_has_media = _message_has_media(message)
@@ -2488,6 +2622,8 @@ class DeluxeBot(commands.Bot):
                             await asyncio.sleep(min(remaining, 6.0))
                     break
                 except discord.HTTPException as e:
+                    if e.status == 403:
+                        return
                     if e.status == 429 and attempt == 0:
                         wait = _extract_retry_after(e, attempt) + random.uniform(0.3, 0.8)
                         if wait >= 5.0:
@@ -2535,7 +2671,7 @@ class DeluxeBot(commands.Bot):
                 return
 
             react_map = self.active_reacts.get(message.channel.id)
-            if react_map and self.user.id in react_map:
+            if react_map and self.user.id in react_map and self._can_react_in(message.channel):
                 self._spawn(self._react_multi(message, list(react_map[self.user.id])))
 
             if self.guard_mode != "off" or (self.animate_enabled and message.content.strip()):
@@ -2543,11 +2679,13 @@ class DeluxeBot(commands.Bot):
             return
 
         react_map = self.active_reacts.get(message.channel.id)
-        if react_map and message.author.id in react_map:
+        if react_map and message.author.id in react_map and self._can_react_in(message.channel):
             self._spawn(self._react_multi(message, list(react_map[message.author.id])))
 
         slide = self.global_slides.get(message.author.id)
         if slide:
+            if not self._can_send_in(message.channel):
+                return
             key = (message.channel.id, message.author.id)
             now = time.monotonic()
             rec = self.slide_typing.pop(key, None)
@@ -2569,7 +2707,7 @@ class DeluxeBot(commands.Bot):
             return
 
         if self.agent_enabled and not message.author.bot:
-            if message.content.startswith("^"):
+            if message.content.startswith("^") or not self._can_send_in(message.channel):
                 return
             if isinstance(message.channel, discord.DMChannel) or (
                 getattr(message.channel, "type", None) == discord.ChannelType.private
@@ -2603,6 +2741,51 @@ class DeluxeBot(commands.Bot):
         async def _only_self_can_run(ctx):
             return self.user is not None and ctx.author.id == self.user.id
 
+        @self.command(aliases=["st", "presence"])
+        async def status(ctx, mode: str = ""):
+            """^status dnd | ^status online (pc) | ^status vr (oculus)"""
+            m = mode.lower().strip()
+            mode_map = {
+                "dnd": "dnd",
+                "red": "dnd",
+                "online": "online",
+                "pc": "online",
+                "green": "online",
+                "desktop": "online",
+                "vr": "vr",
+                "oculus": "vr",
+                "quest": "vr",
+            }
+            target = mode_map.get(m)
+            if not target:
+                return await self.flash_confirm(
+                    ctx.message,
+                    f"STATUS • {self.status_mode.upper()}",
+                    "Use `^status dnd` (red), `^status online` (green PC), or `^status vr` (Oculus VR).",
+                    delay=4.0,
+                )
+
+            self.status_mode = target
+            needed_platform = "vr" if target == "vr" else "desktop"
+            await self.persist_state()
+
+            if needed_platform != self._identified_platform and self._token_ref:
+                note = (
+                    "Reconnecting in 2s as **Meta Quest VR** (close Discord on PC/phone to see VR icon)."
+                    if target == "vr"
+                    else f"Reconnecting in 2s as **Desktop ({target.upper()})**."
+                )
+                await self.flash_confirm(ctx.message, f"STATUS → {target.upper()}", note, delay=2.2)
+                TOKEN_PLATFORM[self._token_ref] = needed_platform
+                self._force_reconnect = True
+                self._reconnect_delay = 2.0
+                await self.close()
+                return
+
+            await self._apply_presence()
+            label = "DND (Red)" if target == "dnd" else ("Online (Green PC)" if target == "online" else "Meta Quest VR")
+            await self.flash_confirm(ctx.message, "STATUS UPDATED", f"Switched to **{label}**.", delay=2.5)
+
         @self.command()
         async def testai(ctx):
             ok, sync_err = await sync_groq_models()
@@ -2616,12 +2799,13 @@ class DeluxeBot(commands.Bot):
                 max_tokens=120,
                 temp=0.80,
             )
+            alive_keys = sum(1 for ki in range(len(GROQ_API_KEYS)) if not _is_groq_key_dead(ki))
             if res:
                 sample_line = f"{humanize_roast(res).rstrip('.,!? ')}, {random.choice(FORB1D_FLEX_CLOSERS)}"
                 await self.flash_confirm(
                     ctx.message,
                     f"GROQ LIVE • {model_used}",
-                    f"Reply: `{style_roast_text(sample_line)}`\n> Keys: `{len(GROQ_API_KEYS)}` | RAM: `{get_rss_mb()}MB`",
+                    f"Reply: `{style_roast_text(sample_line)}`\n> Alive Keys: `{alive_keys}/{len(GROQ_API_KEYS)}` | RAM: `{get_rss_mb()}MB`",
                     delay=7.0,
                 )
             else:
@@ -3053,6 +3237,7 @@ class DeluxeBot(commands.Bot):
             panel = (
                 f"{prefix}> **◈ ꜰᴏʀʙ1ᴅ ᴅᴇʟᴜxᴇ ᴘᴀɴᴇʟ (`^`)**\n"
                 "> ────────────────────\n"
+                "> **^status `dnd|online|vr`** — Switch red DND, green PC, or Oculus VR icon\n"
                 "> **^agent on `[reason]`** / **^agent off** — FORBID AI AGENT\n"
                 "> **^vault** — Reply to an image to lock your vault image\n"
                 "> **^aislide** / **^aislideping** `@u1` — Lifetime text packer\n"
@@ -3089,7 +3274,8 @@ async def status_check(_):
             "ram_mb": get_rss_mb(),
             "ready": f"{ready_count}/{BOT_STATUS['total']}",
             "user": primary.get("user", "none"),
-            "status_mode": primary.get("status_mode", "vr-online"),
+            "status_mode": primary.get("status_mode", "dnd"),
+            "platform": primary.get("platform", "desktop"),
             "slides": sum(a.get("slides", 0) for a in accounts),
             "vault_img": primary.get("vault_img", False),
             "guard": primary.get("guard", "off"),
@@ -3117,13 +3303,15 @@ async def global_gc_loop():
 async def run_bot(token: str):
     retry_delay = 45
     while True:
-        bot = DeluxeBot()
+        platform = TOKEN_PLATFORM.get(token, "desktop")
+        bot = DeluxeBot(token_ref=token, platform=platform)
         try:
-            print("[BOOT] Logging into Discord Gateway (Meta Quest VR)...", flush=True)
+            print(f"[BOOT] Logging into Discord Gateway (platform={platform})...", flush=True)
             await bot.start(token)
             if bot._force_reconnect:
-                print("[WATCHDOG] Reconnecting with fresh IDENTIFY session in 10s...", flush=True)
-                await asyncio.sleep(10)
+                wait = getattr(bot, "_reconnect_delay", 10.0)
+                print(f"[RECONNECT] Fresh IDENTIFY session in {wait:.0f}s...", flush=True)
+                await asyncio.sleep(wait)
                 continue
             return
         except discord.LoginFailure as e:
