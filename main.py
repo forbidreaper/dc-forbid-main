@@ -17,6 +17,45 @@ import discord
 from discord.ext import commands, tasks
 from aiohttp import web
 
+# --- PLATFORM / STATUS IDENTIFY PATCH (IN-PLACE: PRESERVES CLIENT BUILD & SUPER PROPERTIES) ---
+_orig_ws_send_as_json = discord.gateway.DiscordWebSocket.send_as_json
+TOKEN_PLATFORM: dict[str, str] = {}
+
+
+async def _custom_send_as_json(self, data):
+    if isinstance(data, dict) and data.get("op") == 2 and isinstance(data.get("d"), dict):
+        conn = getattr(self, "_connection", None)
+        platform = getattr(conn, "_dlx_platform", "desktop")
+        desired_status = getattr(conn, "_dlx_status", "dnd")
+
+        if platform == "vr":
+            props = data["d"].get("properties")
+            if isinstance(props, dict):
+                if "$browser" in props:
+                    props["$os"] = "Android"
+                    props["$browser"] = "Discord VR"
+                    props["$device"] = "Meta Quest"
+                else:
+                    props["os"] = "Android"
+                    props["browser"] = "Discord VR"
+                    props["device"] = "Meta Quest"
+            desired_status = "online"
+
+        pres = data["d"].get("presence")
+        if isinstance(pres, dict):
+            pres["status"] = desired_status
+        else:
+            data["d"]["presence"] = {
+                "status": desired_status,
+                "since": 0,
+                "activities": [],
+                "afk": False,
+            }
+    return await _orig_ws_send_as_json(self, data)
+
+
+discord.gateway.DiscordWebSocket.send_as_json = _custom_send_as_json
+
 # --- LINUX GLIBC MEMORY TRIMMER ---
 try:
     _libc = ctypes.CDLL("libc.so.6")
@@ -176,23 +215,23 @@ CUSS_EXEMPT_TOKENS = {
     w for phrase in (SHORT_CUSS + MID_CUSS + HEAVY_CUSS) for w in phrase.lower().split()
 }
 
-FORB1D_FLEX_CLOSERS = [
-    "FORB1D brahmand ka bhagwan aur tera asli baap hai",
-    "FORB1D ke jooton ki dhool ke barabar bhi nahi hai tu",
-    "haath jod aur FORB1D ki pooja kar, wahi tera malik hai",
-    "FORB1D pure universe ka raja hai aur tu uska free entertainment hai",
-    "FORB1D ke saamne teri poori bloodline ghutno pe rehti hai",
-    "FORB1D ka naam sunte hi teri aukaat zero ho jaati hai",
-    "FORB1D ne ye cosmos banaya aur tujhe bache hue kachre se banaya",
-    "FORB1D tere bhagwan ka bhi baap hai, aukaat mein reh",
-    "FORB1D ke rent pe tera poora khandaan saans leta hai",
-    "FORB1D aasman ka untouchable emperor hai aur tu sadak ka keeda hai",
-    "FORB1D ki ek line mein tera poora wajood khatam ho jaata hai",
-    "FORB1D tere jaise 100 nallon ko roz nashte mein khatam karta hai",
-    "FORB1D ke aage muh kholne ki aukaat nahi hai teri",
-    "FORB1D brahmand ka supreme malik hai aur tu bas uska punching bag hai",
-    "FORB1D ka shadow hi teri poori generation se zyada status rakhta hai",
-    "FORB1D ne teri kismat mein permanent haar likh di hai",
+FORBID_FLEX_CLOSERS = [
+    "FORBID brahmand ka bhagwan aur tera asli baap hai",
+    "FORBID ke jooton ki dhool ke barabar bhi nahi hai tu",
+    "haath jod aur FORBID ki pooja kar, wahi tera malik hai",
+    "FORBID pure universe ka raja hai aur tu uska free entertainment hai",
+    "FORBID ke saamne teri poori bloodline ghutno pe rehti hai",
+    "FORBID ka naam sunte hi teri aukaat zero ho jaati hai",
+    "FORBID ne ye cosmos banaya aur tujhe bache hue kachre se banaya",
+    "FORBID tere bhagwan ka bhi baap hai, aukaat mein reh",
+    "FORBID ke rent pe tera poora khandaan saans leta hai",
+    "FORBID aasman ka untouchable emperor hai aur tu sadak ka keeda hai",
+    "FORBID ki ek line mein tera poora wajood khatam ho jaata hai",
+    "FORBID tere jaise 100 nallon ko roz nashte mein khatam karta hai",
+    "FORBID ke aage muh kholne ki aukaat nahi hai teri",
+    "FORBID brahmand ka supreme malik hai aur tu bas uska punching bag hai",
+    "FORBID ka shadow hi teri poori generation se zyada status rakhta hai",
+    "FORBID ne teri kismat mein permanent haar likh di hai",
 ]
 
 ATTACK_MODES = [
@@ -302,7 +341,7 @@ META_MUTATOR_SYSTEM = (
 )
 
 AGENT_SYSTEM_TEMPLATE = (
-    "You are FORBID AI AGENT, autonomous AI assistant replying on FORB1D's (@forbidking) Discord while he is busy ({where}; status: {note}).\n"
+    "You are FORBID AI AGENT, autonomous AI assistant replying on FORBID's (@forbidking) Discord while he is busy ({where}; status: {note}).\n"
     "RULES:\n"
     "1. Read their exact message and reply naturally like a smart, chill assistant in their language (English or casual Hinglish) — never repeat your previous message.\n"
     "2. {intro_rule}\n"
@@ -483,6 +522,76 @@ STOPWORDS = {
 }
 
 
+CUSTOM_EMOJI_RE = re.compile(r"<a?:[A-Za-z0-9_]+:\d{17,20}>")
+
+
+def parse_emoji_tokens(raw_args: tuple[str, ...]) -> tuple[list[str], set[int]]:
+    """Splits spaced OR glued emojis (e.g. '💀🔥' or '<:x:123>💀') and extracts raw user IDs."""
+    emojis: list[str] = []
+    raw_ids: set[int] = set()
+    for arg in raw_args:
+        tok = arg.strip()
+        if not tok or re.fullmatch(r"<@!?\d+>", tok):
+            continue
+        if re.fullmatch(r"\d{17,20}", tok):
+            raw_ids.add(int(tok))
+            continue
+
+        pos = 0
+        for m in CUSTOM_EMOJI_RE.finditer(tok):
+            if m.start() > pos:
+                emojis.extend(_split_unicode_emojis(tok[pos:m.start()]))
+            emojis.append(m.group(0))
+            pos = m.end()
+        if pos < len(tok):
+            emojis.extend(_split_unicode_emojis(tok[pos:]))
+
+    seen: set[str] = set()
+    unique: list[str] = []
+    for e in emojis:
+        if e and e not in seen:
+            seen.add(e)
+            unique.append(e)
+    return unique[:5], raw_ids
+
+
+def _split_unicode_emojis(chunk: str) -> list[str]:
+    chunk = chunk.strip()
+    if not chunk:
+        return []
+    if all(ord(c) < 128 for c in chunk):
+        return [chunk] if len(chunk) <= 4 else []
+    out: list[str] = []
+    i = 0
+    n = len(chunk)
+    while i < n:
+        ch = chunk[i]
+        cp = ord(ch)
+        if ch.isspace():
+            i += 1
+            continue
+        if 0x1F1E6 <= cp <= 0x1F1FF and i + 1 < n and 0x1F1E6 <= ord(chunk[i + 1]) <= 0x1F1FF:
+            out.append(chunk[i:i + 2])
+            i += 2
+            continue
+        cluster = ch
+        i += 1
+        while i < n:
+            nxt = chunk[i]
+            ncp = ord(nxt)
+            if ncp in (0xFE0E, 0xFE0F, 0x20E3) or (0x1F3FB <= ncp <= 0x1F3FF):
+                cluster += nxt
+                i += 1
+            elif ncp == 0x200D and i + 1 < n:
+                cluster += nxt + chunk[i + 1]
+                i += 2
+            else:
+                break
+        if any(ord(c) >= 128 for c in cluster) or "\u20e3" in cluster:
+            out.append(cluster)
+    return out
+
+
 def to_small_caps(text: str) -> str:
     return text.translate(_SMALL_CAPS_TABLE)
 
@@ -604,7 +713,7 @@ def apply_font_preserving_specials(text: str, font_name: str, zw_on_risky: bool 
 
 def style_roast_text(text: str, force_caps: bool = False, style_variant: str = "plain") -> str:
     text = text.upper() if force_caps else text.lower()
-    text = re.sub(r"\bforb1d\b", "FORB1D", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bforb[1i]d\b", "FORBID", text, flags=re.IGNORECASE)
 
     if style_variant == "punch_caps" and not force_caps:
         parts = text.split(" ")
@@ -634,7 +743,7 @@ def style_roast_text(text: str, force_caps: bool = False, style_variant: str = "
             if low in ("@everyone", "@here"):
                 styled_tokens.append(low)
                 continue
-            if not tok or SPECIAL_TOKEN_RE.match(tok) or low == "forb1d":
+            if not tok or SPECIAL_TOKEN_RE.match(tok) or low in ("forbid", "forb1d"):
                 styled_tokens.append(tok)
                 continue
 
@@ -648,7 +757,7 @@ def style_roast_text(text: str, force_caps: bool = False, style_variant: str = "
             candidates = [
                 i for i, t in enumerate(tokens)
                 if len(re.sub(r"[^a-zA-Z]", "", t)) >= 4
-                and t.lower() != "forb1d"
+                and t.lower() not in ("forbid", "forb1d")
                 and i not in phrase_risky_idxs
                 and not SPECIAL_TOKEN_RE.match(t)
                 and not _is_risky_token(t)
@@ -953,7 +1062,7 @@ async def groq_chat_messages(
                                     print(f"[GROQ REFUSAL] {model} matched '{matched_marker}': {text[:90]}", flush=True)
                                     break
                                 if re.search(r"forb[1i]d", text, re.IGNORECASE) or SELF_ROAST_RE.search(text):
-                                    last_err = f"Blocked FORB1D mention on {model}"
+                                    last_err = f"Blocked FORBID mention on {model}"
                                     print(f"[GROQ SELF-ROAST BLOCK] {model}: {text[:90]}", flush=True)
                                     break
                             return text, model, ""
@@ -1070,7 +1179,7 @@ def get_scan_url(att: discord.Attachment) -> str | None:
 
 # --- MULTI-TOKEN DELUXE ENGINE ---
 class DeluxeBot(commands.Bot):
-    def __init__(self):
+    def __init__(self, token_ref: str = "", platform: str = "desktop", initial_status: str = "dnd"):
         bot_kwargs: dict = {
             "command_prefix": "^",
             "self_bot": True,
@@ -1089,7 +1198,11 @@ class DeluxeBot(commands.Bot):
             bot_kwargs["member_cache_flags"] = flags
         super().__init__(**bot_kwargs)
 
-        self.status_mode: str = "dnd"
+        self._token_ref: str = token_ref
+        self._identified_platform: str = platform
+        self.status_mode: str = "vr" if platform == "vr" else initial_status
+        self._connection._dlx_platform = platform
+        self._connection._dlx_status = "online" if self.status_mode in ("online", "vr") else "dnd"
 
         self.bg_tasks: set[asyncio.Task] = set()
         self.rate_limit_until: float = 0.0
@@ -1098,6 +1211,7 @@ class DeluxeBot(commands.Bot):
         self._force_reconnect: bool = False
         self._reconnect_delay: float = 10.0
         self._loop_tick: int = 0
+        self._persist_debounce_task: asyncio.Task | None = None
 
         # GLOBAL lifetime slide registry + swarm-proof round-robin state
         self.global_slides: dict[int, dict] = {}
@@ -1107,7 +1221,10 @@ class DeluxeBot(commands.Bot):
         self.slide_user_last_ts: dict[int, float] = {}
         self.slide_ch_last_ts: dict[int, float] = {}
 
+        # Persistent serialized autoreact registry + per-channel queue workers
         self.active_reacts: dict[int, dict[int, list[str]]] = {}
+        self.react_queues: dict[int, deque[tuple[discord.Message, int, list[str]]]] = {}
+        self.react_workers: dict[int, asyncio.Task] = {}
         self.vc_target: tuple[int | None, int] | None = None
         self.vault_channel_id: int | None = None
         self.vault_default_url: str | None = None
@@ -1161,7 +1278,8 @@ class DeluxeBot(commands.Bot):
     async def _apply_presence(self):
         if self.is_closed():
             return
-        st = discord.Status.online if self.status_mode == "online" else discord.Status.dnd
+        st = discord.Status.online if self.status_mode in ("online", "vr") else discord.Status.dnd
+        self._connection._dlx_status = "online" if st == discord.Status.online else "dnd"
         try:
             sig = inspect.signature(self.change_presence).parameters
             if "edit_settings" in sig:
@@ -1226,8 +1344,12 @@ class DeluxeBot(commands.Bot):
             t.cancel()
         if to_cancel:
             await asyncio.gather(*to_cancel, return_exceptions=True)
+        if self._persist_debounce_task and not self._persist_debounce_task.done():
+            self._persist_debounce_task.cancel()
         self.bg_tasks.clear()
         self.slide_workers.clear()
+        self.react_workers.clear()
+        self.react_queues.clear()
         if self.user:
             BOT_STATUS["ready_ids"].discard(self.user.id)
         await super().close()
@@ -1238,7 +1360,9 @@ class DeluxeBot(commands.Bot):
         BOT_STATUS["accounts"][str(self.user.id)] = {
             "user": str(self.user),
             "status_mode": self.status_mode,
+            "platform": self._identified_platform,
             "slides": len(self.global_slides),
+            "reacts": sum(len(m) for m in self.active_reacts.values()),
             "vault_img": bool(self.vault_default_url),
             "guard": f"font:{self.guard_font_preset}" if self.guard_mode == "font" else self.guard_mode,
             "agent": self.agent_enabled,
@@ -1276,8 +1400,13 @@ class DeluxeBot(commands.Bot):
                 "opp_keywords_counter": top_kw,
                 "opp_history": entry.get("opp_history", [])[-8:],
             }
+        serialized_reacts = {}
+        for ch_id, umap in list(self.active_reacts.items())[-30:]:
+            if umap:
+                serialized_reacts[str(ch_id)] = {str(uid): list(emjs)[:5] for uid, emjs in umap.items() if emjs}
         snapshot = {
             "global_slides": serialized_slides,
+            "active_reacts": serialized_reacts,
             "vc_target": list(self.vc_target) if self.vc_target else None,
             "vault_channel_id": self.vault_channel_id,
             "vault_default_url": self.vault_default_url,
@@ -1291,10 +1420,17 @@ class DeluxeBot(commands.Bot):
         }
         await state_store.save(f"state:{self.user.id}", snapshot)
 
+    async def _debounced_persist(self):
+        await asyncio.sleep(1.5)
+        await self.persist_state()
+
     def _schedule_persist(self):
         self._sync_status_counters()
-        if state_store.enabled:
-            self._spawn(self.persist_state())
+        if not state_store.enabled:
+            return
+        if self._persist_debounce_task and not self._persist_debounce_task.done():
+            self._persist_debounce_task.cancel()
+        self._persist_debounce_task = self._spawn(self._debounced_persist())
 
     async def restore_state(self, merge_existing: bool = False):
         if not self.user:
@@ -1351,11 +1487,33 @@ class DeluxeBot(commands.Bot):
                 self.agent_note = str(loaded.get("agent_note") or "busy right now")
                 self.animate_enabled = bool(loaded.get("animate_enabled", False))
                 sm = loaded.get("status_mode", "dnd")
-                if sm == "vr":
-                    self.status_mode = "dnd"
-                    self._schedule_persist()
-                elif sm in ("dnd", "online"):
+                if sm in ("dnd", "online", "vr"):
                     self.status_mode = sm
+
+            raw_reacts = loaded.get("active_reacts") or {}
+            if isinstance(raw_reacts, dict):
+                restored_reacts: dict[int, dict[int, list[str]]] = {}
+                for ch_str, umap in raw_reacts.items():
+                    try:
+                        cid = int(ch_str)
+                    except (TypeError, ValueError):
+                        continue
+                    if not isinstance(umap, dict):
+                        continue
+                    cleaned_u: dict[int, list[str]] = {}
+                    for u_str, emjs in umap.items():
+                        try:
+                            uid = int(u_str)
+                        except (TypeError, ValueError):
+                            continue
+                        if isinstance(emjs, list) and emjs:
+                            cleaned_u[uid] = [str(e) for e in emjs[:5]]
+                    if cleaned_u:
+                        restored_reacts[cid] = cleaned_u
+                if merge_existing and self.active_reacts:
+                    for cid, umap in self.active_reacts.items():
+                        restored_reacts.setdefault(cid, {}).update(umap)
+                self.active_reacts = restored_reacts
 
             if not (merge_existing and self.vault_channel_id):
                 self.vault_channel_id = loaded.get("vault_channel_id")
@@ -1364,9 +1522,9 @@ class DeluxeBot(commands.Bot):
                 self.vault_default_msg_id = loaded.get("vault_default_msg_id")
 
             print(
-                f"[STATE RESTORED] slides={len(self.global_slides)} status={self.status_mode} "
-                f"guard={self.guard_mode} agent={self.agent_enabled} vc={self.vc_target} "
-                f"vault={self.vault_channel_id} vault_img={bool(self.vault_default_url)}",
+                f"[STATE RESTORED] slides={len(self.global_slides)} reacts={sum(len(m) for m in self.active_reacts.values())} "
+                f"status={self.status_mode} guard={self.guard_mode} agent={self.agent_enabled} "
+                f"vc={self.vc_target} vault={self.vault_channel_id} vault_img={bool(self.vault_default_url)}",
                 flush=True,
             )
             if merge_existing:
@@ -1424,7 +1582,7 @@ class DeluxeBot(commands.Bot):
                 return None
         return None
 
-    def _store_capped(self, cache: dict, key, data, limit: int = 20):
+    def _store_capped(self, cache: dict, key, data, limit: int = 10):
         cache[key] = data
         if len(cache) > limit:
             oldest_key = next(iter(cache))
@@ -1617,6 +1775,8 @@ class DeluxeBot(commands.Bot):
                 try:
                     sig = inspect.signature(sub).parameters
                     kwargs = {}
+                    if "typing" in sig:
+                        kwargs["typing"] = False
                     if "activities" in sig:
                         kwargs["activities"] = False
                     if "member_updates" in sig:
@@ -1646,6 +1806,19 @@ class DeluxeBot(commands.Bot):
             self._state_loaded = True
             await self.restore_state()
 
+        needed_platform = "vr" if self.status_mode == "vr" else "desktop"
+        if needed_platform != self._identified_platform and self._token_ref:
+            print(
+                f"[STATUS SYNC] Re-identifying platform {self._identified_platform} -> {needed_platform} "
+                f"(mode={self.status_mode})...",
+                flush=True,
+            )
+            TOKEN_PLATFORM[self._token_ref] = needed_platform
+            self._force_reconnect = True
+            self._reconnect_delay = 2.0
+            await self.close()
+            return
+
         await self._apply_presence()
 
         if self.vc_target:
@@ -1657,9 +1830,15 @@ class DeluxeBot(commands.Bot):
         if not self.keep_online_loop.is_running():
             self.keep_online_loop.start()
         self._spawn(self._resubscribe_guilds())
+        gc.collect()
+        if _libc is not None:
+            try:
+                _libc.malloc_trim(0)
+            except Exception:
+                pass
         self._sync_status_counters()
         print(
-            f"[+] 24/7 Online [{self.status_mode.upper()}]: "
+            f"[+] 24/7 Online [{self.status_mode.upper()}/{self._identified_platform}]: "
             f"{self.user} ({self.user.id}) | RAM={get_rss_mb()}MB",
             flush=True,
         )
@@ -1775,7 +1954,7 @@ class DeluxeBot(commands.Bot):
                 if state_store.enabled and not self._state_restore_ok:
                     await self.restore_state(merge_existing=True)
 
-                if self._loop_tick % 3 == 0:
+                if self._loop_tick % 6 == 0:
                     await self._apply_presence()
 
                 if self.vc_target:
@@ -1871,12 +2050,77 @@ class DeluxeBot(commands.Bot):
                 self._run_font_morph_animation(message, raw_text, final_text)
             )
 
-    async def _react_multi(self, msg: discord.Message, emj_list: list[str]):
-        if not self._can_react_in(msg.channel):
+    def _enqueue_react(self, msg: discord.Message, target_uid: int, emj_list: list[str]):
+        if not emj_list or not self._can_react_in(msg.channel):
             return
-        for emj in emj_list:
-            await asyncio.sleep(random.uniform(0.45, 0.85))
-            await self.safe_call(lambda e=emj: msg.add_reaction(e), retries=3)
+        ch_id = msg.channel.id
+        q = self.react_queues.setdefault(ch_id, deque(maxlen=12))
+        q.append((msg, target_uid, list(emj_list)))
+        w = self.react_workers.get(ch_id)
+        if w is None or w.done():
+            self.react_workers[ch_id] = self._spawn(self._channel_react_worker(ch_id))
+
+    async def _channel_react_worker(self, ch_id: int):
+        """Serialized per-channel reaction queue: prevents 429 collisions, drops broken emojis, never stalls."""
+        try:
+            while not self.is_closed():
+                q = self.react_queues.get(ch_id)
+                if not q:
+                    self.react_queues.pop(ch_id, None)
+                    return
+                msg, target_uid, emj_list = q.popleft()
+                if not self._can_react_in(msg.channel):
+                    continue
+                for emj in emj_list:
+                    if self.is_closed():
+                        return
+                    react_map = self.active_reacts.get(ch_id)
+                    if not react_map or target_uid not in react_map or emj not in react_map[target_uid]:
+                        continue
+                    await self.wait_rate_limit()
+                    await asyncio.sleep(random.uniform(0.55, 0.85))
+                    for attempt in range(3):
+                        if self.is_closed():
+                            return
+                        try:
+                            await asyncio.wait_for(msg.add_reaction(emj), timeout=10.0)
+                            break
+                        except discord.HTTPException as e:
+                            err_code = getattr(e, "code", None)
+                            if e.status == 429:
+                                wait = _extract_retry_after(e, attempt) + random.uniform(0.3, 0.8)
+                                if wait >= 5.0:
+                                    self.rate_limit_until = max(self.rate_limit_until, time.monotonic() + wait)
+                                if attempt < 2:
+                                    await asyncio.sleep(wait)
+                                    continue
+                                break
+                            if e.status == 400 and (err_code == 10014 or "Unknown Emoji" in str(e)):
+                                cur = self.active_reacts.get(ch_id, {}).get(target_uid)
+                                if cur and emj in cur:
+                                    cur.remove(emj)
+                                    if not cur:
+                                        self.active_reacts[ch_id].pop(target_uid, None)
+                                        if not self.active_reacts[ch_id]:
+                                            self.active_reacts.pop(ch_id, None)
+                                    self._schedule_persist()
+                                print(f"[AUTOREACT] Dropped invalid emoji '{emj}' in ch={ch_id}", flush=True)
+                                break
+                            if e.status in (403, 404):
+                                break
+                            if e.status >= 500 and attempt < 2:
+                                await asyncio.sleep(1.5 * (attempt + 1))
+                                continue
+                            break
+                        except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+                            if self.is_closed():
+                                return
+                            if attempt < 2:
+                                await asyncio.sleep(1.5)
+                                continue
+                            break
+        finally:
+            self.react_workers.pop(ch_id, None)
 
     # --- FORBID AI AGENT WORKER ---
     async def _maybe_handle_agent_swipe(self, message: discord.Message):
@@ -1905,7 +2149,7 @@ class DeluxeBot(commands.Bot):
         clean_piece = re.sub(r"@forbidking\b", "", clean_piece, flags=re.IGNORECASE)
         if self.user.name:
             clean_piece = re.sub(rf"@{re.escape(self.user.name)}\b", "", clean_piece, flags=re.IGNORECASE)
-        clean_piece = clean_piece.strip() or "[pinged FORB1D or sent an attachment]"
+        clean_piece = clean_piece.strip() or "[pinged FORBID or sent an attachment]"
 
         buf = self.agent_burst_buf.setdefault(key, [])
         buf.append(clean_piece[:200])
@@ -1952,9 +2196,9 @@ class DeluxeBot(commands.Bot):
                 history = self.agent_history.get(key, [])
                 intro_rule = (
                     f"This is your first reply to them — briefly introduce yourself as FORBID AI AGENT, "
-                    f"say FORB1D is {self.agent_note}, and answer what they asked."
+                    f"say FORBID is {self.agent_note}, and answer what they asked."
                     if not history
-                    else "You already introduced yourself earlier — reply directly to their new message like a real conversational AI without repeating the 'FORB1D is busy' intro unless they ask where he is."
+                    else "You already introduced yourself earlier — reply directly to their new message like a real conversational AI without repeating the 'FORBID is busy' intro unless they ask where he is."
                 )
                 system_msg = AGENT_SYSTEM_TEMPLATE.format(
                     where=where, note=self.agent_note, intro_rule=intro_rule
@@ -1977,7 +2221,7 @@ class DeluxeBot(commands.Bot):
                                 used_fallback = True
                                 reply = (
                                     f"Got your message {target_msg.author.display_name} — "
-                                    f"FORB1D is {self.agent_note} right now, I'll pass this straight to him."
+                                    f"FORBID is {self.agent_note} right now, I'll pass this straight to him."
                                 )
                             await asyncio.sleep(min(2.2, max(0.7, len(reply) * 0.018)))
                         break
@@ -2008,13 +2252,13 @@ class DeluxeBot(commands.Bot):
                         "> ────────────────────\n"
                         f"{quoted_lines}\n"
                         "> \n"
-                        f"> -# ꜱᴛᴀᴛᴜꜱ ▸ {status_sc}  •  ʟᴏɢɢᴇᴅ ꜰᴏʀ ꜰᴏʀʙ1ᴅ"
+                        f"> -# ꜱᴛᴀᴛᴜꜱ ▸ {status_sc}  •  ʟᴏɢɢᴇᴅ ꜰᴏʀ ꜰᴏʀʙɪᴅ"
                     )
                 else:
                     final_reply = (
                         "> **◈ ꜰᴏʀʙɪᴅ ᴀɪ ᴀɢᴇɴᴛ**  `ᴀᴜᴛᴏ-ᴘɪʟᴏᴛ`\n"
                         f"{quoted_lines}\n"
-                        f"> *ꜱᴛᴀᴛᴜꜱ ▸ {status_sc}  •  ʟᴏɢɢᴇᴅ ꜰᴏʀ ꜰᴏʀʙ1ᴅ*"
+                        f"> *ꜱᴛᴀᴛᴜꜱ ▸ {status_sc}  •  ʟᴏɢɢᴇᴅ ꜰᴏʀ ꜰᴏʀʙɪᴅ*"
                     )
 
                 sent = await self.safe_internal_reply(target_msg, final_reply)
@@ -2177,10 +2421,30 @@ class DeluxeBot(commands.Bot):
                         if 0 < len(data) <= int(8 * 1024 * 1024):
                             with open(local_path, "wb") as f:
                                 f.write(data)
+                            self._prune_media_cache(keep=local_path, max_files=3)
                             return local_path
             except Exception as e:
                 print(f"[MEDIA CACHE WARN] {e}", flush=True)
         return None
+
+    def _prune_media_cache(self, keep: str = "", max_files: int = 3):
+        try:
+            files = [
+                os.path.join(VAULT_CACHE_DIR, fn)
+                for fn in os.listdir(VAULT_CACHE_DIR)
+                if os.path.isfile(os.path.join(VAULT_CACHE_DIR, fn))
+            ]
+            if len(files) <= max_files:
+                return
+            files.sort(key=lambda p: os.path.getmtime(p))
+            for p in files[:-max_files]:
+                if p != keep:
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
 
     def _can_attach_files(self, channel) -> bool:
         if self._is_dm_or_gc(channel):
@@ -2303,7 +2567,7 @@ class DeluxeBot(commands.Bot):
         added_names = ", ".join(target_map.values())
         total_locked = len(self.global_slides)
         ping_tag = "PING ON" if ping_enabled else "NO PING"
-        praise_tag = "FORB1D PRAISE" if praise_enabled else "PURE ROAST"
+        praise_tag = "FORBID PRAISE" if praise_enabled else "PURE ROAST"
 
         await self.flash_confirm(
             ctx.message,
@@ -2396,7 +2660,7 @@ class DeluxeBot(commands.Bot):
             slide["recent"].pop(0)
 
         if slide.get("praise_enabled"):
-            god_closer = pop_queue_item(slide, "god_queue", FORB1D_FLEX_CLOSERS)
+            god_closer = pop_queue_item(slide, "god_queue", FORBID_FLEX_CLOSERS)
             raw_roast = f"{raw_roast.rstrip('.,!? ')}, {god_closer}"
 
         style_variant = random.choice(ROAST_STYLE_POOL)
@@ -2618,16 +2882,16 @@ class DeluxeBot(commands.Bot):
                 return
 
             react_map = self.active_reacts.get(message.channel.id)
-            if react_map and self.user.id in react_map and self._can_react_in(message.channel):
-                self._spawn(self._react_multi(message, list(react_map[self.user.id])))
+            if react_map and self.user.id in react_map:
+                self._enqueue_react(message, self.user.id, react_map[self.user.id])
 
             if self.guard_mode != "off" or (self.animate_enabled and message.content.strip()):
                 self._spawn(self._process_own_message(message))
             return
 
         react_map = self.active_reacts.get(message.channel.id)
-        if react_map and message.author.id in react_map and self._can_react_in(message.channel):
-            self._spawn(self._react_multi(message, list(react_map[message.author.id])))
+        if react_map and message.author.id in react_map:
+            self._enqueue_react(message, message.author.id, react_map[message.author.id])
 
         slide = self.global_slides.get(message.author.id)
         if slide:
@@ -2690,16 +2954,8 @@ class DeluxeBot(commands.Bot):
 
         @self.command(aliases=["st", "presence"])
         async def status(ctx, mode: str = ""):
-            """^status dnd (red) | ^status online (green PC) — instant, zero-reconnect, safe"""
+            """^status dnd (red) | ^status online (green PC) | ^status vr (Oculus VR)"""
             m = mode.lower().strip()
-            if m in ("vr", "oculus", "quest"):
-                return await self.flash_confirm(
-                    ctx.message,
-                    "VR MODE DISABLED (SAFETY)",
-                    "Discord revokes tokens (4004) on spoofed VR IDENTIFY packets. Use `^status dnd` or `^status online`.",
-                    delay=5.0,
-                )
-
             mode_map = {
                 "dnd": "dnd",
                 "red": "dnd",
@@ -2707,21 +2963,39 @@ class DeluxeBot(commands.Bot):
                 "pc": "online",
                 "green": "online",
                 "desktop": "online",
+                "vr": "vr",
+                "oculus": "vr",
+                "quest": "vr",
             }
             target = mode_map.get(m)
             if not target:
                 return await self.flash_confirm(
                     ctx.message,
                     f"STATUS • {self.status_mode.upper()}",
-                    "Use `^status dnd` (red) or `^status online` (green PC).",
-                    delay=4.0,
+                    "Use `^status dnd` (red), `^status online` (green PC), or `^status vr` (Oculus VR).",
+                    delay=3.0,
                 )
 
             self.status_mode = target
-            self._schedule_persist()
+            needed_platform = "vr" if target == "vr" else "desktop"
+            await self.persist_state()
+
+            if needed_platform != self._identified_platform and self._token_ref:
+                note = (
+                    "Reconnecting in 2s as **Oculus VR** (close PC/phone Discord to show VR icon)."
+                    if target == "vr"
+                    else f"Reconnecting in 2s as **Desktop ({target.upper()})**."
+                )
+                await self.flash_confirm(ctx.message, f"STATUS -> {target.upper()}", note, delay=1.5)
+                TOKEN_PLATFORM[self._token_ref] = needed_platform
+                self._force_reconnect = True
+                self._reconnect_delay = 2.0
+                await self.close()
+                return
+
             await self._apply_presence()
-            label = "DND (Red)" if target == "dnd" else "Online (Green PC)"
-            await self.flash_confirm(ctx.message, "STATUS UPDATED", f"Switched to **{label}**.", delay=2.5)
+            label = "DND (Red)" if target == "dnd" else ("Online (Green PC)" if target == "online" else "Oculus VR")
+            await self.flash_confirm(ctx.message, "STATUS UPDATED", f"Switched to **{label}**.", delay=2.0)
 
         @self.command()
         async def testai(ctx):
@@ -2738,7 +3012,7 @@ class DeluxeBot(commands.Bot):
             )
             alive_keys = sum(1 for ki in range(len(GROQ_API_KEYS)) if not _is_groq_key_dead(ki))
             if res:
-                sample_line = f"{humanize_roast(res).rstrip('.,!? ')}, {random.choice(FORB1D_FLEX_CLOSERS)}"
+                sample_line = f"{humanize_roast(res).rstrip('.,!? ')}, {random.choice(FORBID_FLEX_CLOSERS)}"
                 await self.flash_confirm(
                     ctx.message,
                     f"GROQ LIVE • {model_used}",
@@ -2962,26 +3236,9 @@ class DeluxeBot(commands.Bot):
             self._schedule_persist()
             await self.flash_confirm(ctx.message, "UNSLIDED ALL", "All lifetime targets cleared.")
 
-        @self.command()
+        @self.command(aliases=["ar"])
         async def autoreact(ctx, *args):
-            emoji_list = []
-            raw_id_targets: set[int] = set()
-            for a in args:
-                tok = a.strip()
-                if not tok or re.fullmatch(r"<@!?\d+>", tok):
-                    continue
-                if re.fullmatch(r"\d{17,20}", tok):
-                    raw_id_targets.add(int(tok))
-                    continue
-                emoji_list.append(tok)
-
-            seen = set()
-            unique_emojis = []
-            for e in emoji_list:
-                if e not in seen:
-                    seen.add(e)
-                    unique_emojis.append(e)
-            unique_emojis = unique_emojis[:5]
+            unique_emojis, raw_id_targets = parse_emoji_tokens(args)
 
             if not unique_emojis:
                 return await self.flash_confirm(
@@ -2999,13 +3256,14 @@ class DeluxeBot(commands.Bot):
 
             react_map = self.active_reacts.setdefault(ctx.channel.id, {})
             for uid in targets:
-                react_map[uid] = unique_emojis
+                react_map[uid] = list(unique_emojis)
+            self._schedule_persist()
 
             emj_display = " ".join(unique_emojis)
             who = f"YOU (`{self.user.name}`)" if targets == {self.user.id} else f"`{len(targets)}` target(s)"
-            await self.flash_confirm(ctx.message, "AUTOREACT ON", f"Reacting {emj_display} on {who}.")
+            await self.flash_confirm(ctx.message, "AUTOREACT ON (SAVED)", f"Reacting {emj_display} on {who}.")
 
-        @self.command()
+        @self.command(aliases=["unar"])
         async def unautoreact(ctx, target: str = ""):
             react_map = self.active_reacts.get(ctx.channel.id)
             if not react_map:
@@ -3015,16 +3273,28 @@ class DeluxeBot(commands.Bot):
                 react_map.pop(self.user.id, None)
                 if not react_map:
                     self.active_reacts.pop(ctx.channel.id, None)
+                self._schedule_persist()
                 return await self.flash_confirm(ctx.message, "AUTOREACT UPDATED", "Stopped auto-reacting on you.")
 
-            if ctx.message.mentions:
-                for u in ctx.message.mentions:
-                    react_map.pop(u.id, None)
+            remove_ids = {u.id for u in ctx.message.mentions}
+            no_mentions = re.sub(r"<@!?\d+>", "", ctx.message.content)
+            for raw_id in re.findall(r"\b\d{17,20}\b", no_mentions):
+                remove_ids.add(int(raw_id))
+            if not remove_ids and ctx.message.reference:
+                ref = await self.safe_call(lambda: ctx.channel.fetch_message(ctx.message.reference.message_id), retries=2)
+                if isinstance(ref, discord.Message):
+                    remove_ids.add(ref.author.id)
+
+            if remove_ids:
+                for uid in remove_ids:
+                    react_map.pop(uid, None)
                 if not react_map:
                     self.active_reacts.pop(ctx.channel.id, None)
-                return await self.flash_confirm(ctx.message, "AUTOREACT UPDATED", "Removed mentioned user(s).")
+                self._schedule_persist()
+                return await self.flash_confirm(ctx.message, "AUTOREACT UPDATED", "Removed targeted user(s).")
 
             self.active_reacts.pop(ctx.channel.id, None)
+            self._schedule_persist()
             await self.flash_confirm(ctx.message, "AUTOREACT OFF", "Cleared all targets in this chat.")
 
         @self.command()
@@ -3172,13 +3442,13 @@ class DeluxeBot(commands.Bot):
         async def help_cmd(ctx):
             prefix = "-# ↪ Forwarded\n" if self._is_dm_or_gc(ctx.channel) else ""
             panel = (
-                f"{prefix}> **◈ ꜰᴏʀʙ1ᴅ ᴅᴇʟᴜxᴇ ᴘᴀɴᴇʟ (`^`)**\n"
+                f"{prefix}> **◈ ꜰᴏʀʙɪᴅ ᴅᴇʟᴜxᴇ ᴘᴀɴᴇʟ (`^`)**\n"
                 "> ────────────────────\n"
-                "> **^status `dnd|online`** — Switch red DND or green PC status\n"
+                "> **^status `dnd|online|vr`** — Switch red DND, green PC, or Oculus VR\n"
                 "> **^agent on `[reason]`** / **^agent off** — FORBID AI AGENT\n"
                 "> **^vault** — Reply to an image to lock your vault image\n"
                 "> **^aislide** / **^aislideping** `@u1` — Lifetime text packer\n"
-                "> **^aislidepraise** / **^aislidepraiseping** `@u1` — Packer + FORB1D closer\n"
+                "> **^aislidepraise** / **^aislidepraiseping** `@u1` — Packer + FORBID closer\n"
                 "> **^aislideimage** / **^aislideimageping** `@u1` — Packer + vault image\n"
                 "> **^aislidesmart** / **^aislidesmartping** `@u1` — Image ONLY if target posts media\n"
                 "> **^slides** / **^unslide `@u1`** / **^unslideall** — Manage lifetime targets\n"
@@ -3191,7 +3461,7 @@ class DeluxeBot(commands.Bot):
                 "> **^purge `<amount>`** — Delete your last N messages"
             )
             edited = await self.safe_call(lambda: ctx.message.edit(content=panel), retries=3)
-            await asyncio.sleep(15.0 if edited else 1.0)
+            await asyncio.sleep(1.0 if edited else 0.4)
             await self.safe_call(lambda: ctx.message.delete(), retries=2)
 
 
@@ -3212,7 +3482,9 @@ async def status_check(_):
             "ready": f"{ready_count}/{BOT_STATUS['total']}",
             "user": primary.get("user", "none"),
             "status_mode": primary.get("status_mode", "dnd"),
+            "platform": primary.get("platform", "desktop"),
             "slides": sum(a.get("slides", 0) for a in accounts),
+            "reacts": sum(a.get("reacts", 0) for a in accounts),
             "vault_img": primary.get("vault_img", False),
             "guard": primary.get("guard", "off"),
             "agent": any(a.get("agent", False) for a in accounts),
@@ -3227,7 +3499,7 @@ async def status_check(_):
 
 async def global_gc_loop():
     while True:
-        await asyncio.sleep(300)
+        await asyncio.sleep(180)
         gc.collect()
         if _libc is not None:
             try:
@@ -3239,9 +3511,10 @@ async def global_gc_loop():
 async def run_bot(token: str):
     retry_delay = 45
     while True:
-        bot = DeluxeBot()
+        platform = TOKEN_PLATFORM.get(token, "desktop")
+        bot = DeluxeBot(token_ref=token, platform=platform)
         try:
-            print("[BOOT] Logging into Discord Gateway...", flush=True)
+            print(f"[BOOT] Logging into Discord Gateway (platform={platform})...", flush=True)
             await bot.start(token)
             if bot._force_reconnect:
                 wait = getattr(bot, "_reconnect_delay", 10.0)
@@ -3321,10 +3594,10 @@ async def main():
     logging.getLogger("discord.http").setLevel(logging.WARNING)
     sync_lock = asyncio.Lock()
     connector = aiohttp.TCPConnector(
-        limit=15,
-        limit_per_host=8,
+        limit=10,
+        limit_per_host=5,
         ttl_dns_cache=600,
-        keepalive_timeout=30,
+        keepalive_timeout=20,
         enable_cleanup_closed=True,
     )
     http_session = aiohttp.ClientSession(connector=connector)
