@@ -10,6 +10,9 @@ RUN pip install --no-cache-dir \
 FROM python:3.11-slim
 
 ENV MALLOC_ARENA_MAX=2 \
+    MALLOC_TRIM_THRESHOLD_=65536 \
+    MALLOC_MMAP_THRESHOLD_=65536 \
+    PYTHONOPTIMIZE=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
@@ -22,4 +25,4 @@ COPY --chown=appuser:appuser main.py .
 
 USER appuser
 
-CMD ["python", "-u", "main.py"]
+CMD ["python", "-O", "-u", "main.py"]
