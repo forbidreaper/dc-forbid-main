@@ -17,49 +17,6 @@ import discord
 from discord.ext import commands, tasks
 from aiohttp import web
 
-# --- PLATFORM / STATUS IDENTIFY PATCH (DESKTOP OR META QUEST VR) ---
-_orig_ws_send_as_json = discord.gateway.DiscordWebSocket.send_as_json
-TOKEN_PLATFORM: dict[str, str] = {}
-
-
-async def _custom_send_as_json(self, data):
-    if isinstance(data, dict) and data.get("op") == 2 and isinstance(data.get("d"), dict):
-        conn = getattr(self, "_connection", None)
-        platform = getattr(conn, "_dlx_platform", "desktop")
-        desired_status = getattr(conn, "_dlx_status", "dnd")
-
-        if platform == "vr":
-            props = data["d"].get("properties")
-            if isinstance(props, dict):
-                if "$browser" in props:
-                    data["d"]["properties"] = {
-                        "$os": "Android",
-                        "$browser": "Discord VR",
-                        "$device": "Meta Quest",
-                    }
-                else:
-                    data["d"]["properties"] = {
-                        "os": "Android",
-                        "browser": "Discord VR",
-                        "device": "Meta Quest",
-                    }
-            desired_status = "online"
-
-        pres = data["d"].get("presence")
-        if isinstance(pres, dict):
-            pres["status"] = desired_status
-        else:
-            data["d"]["presence"] = {
-                "status": desired_status,
-                "since": 0,
-                "activities": [],
-                "afk": False,
-            }
-    return await _orig_ws_send_as_json(self, data)
-
-
-discord.gateway.DiscordWebSocket.send_as_json = _custom_send_as_json
-
 # --- LINUX GLIBC MEMORY TRIMMER ---
 try:
     _libc = ctypes.CDLL("libc.so.6")
@@ -1113,7 +1070,7 @@ def get_scan_url(att: discord.Attachment) -> str | None:
 
 # --- MULTI-TOKEN DELUXE ENGINE ---
 class DeluxeBot(commands.Bot):
-    def __init__(self, token_ref: str = "", platform: str = "desktop", initial_status: str = "dnd"):
+    def __init__(self):
         bot_kwargs: dict = {
             "command_prefix": "^",
             "self_bot": True,
@@ -1132,11 +1089,7 @@ class DeluxeBot(commands.Bot):
             bot_kwargs["member_cache_flags"] = flags
         super().__init__(**bot_kwargs)
 
-        self._token_ref: str = token_ref
-        self._identified_platform: str = platform
-        self.status_mode: str = "vr" if platform == "vr" else initial_status
-        self._connection._dlx_platform = platform
-        self._connection._dlx_status = "online" if self.status_mode in ("online", "vr") else "dnd"
+        self.status_mode: str = "dnd"
 
         self.bg_tasks: set[asyncio.Task] = set()
         self.rate_limit_until: float = 0.0
@@ -1206,8 +1159,9 @@ class DeluxeBot(commands.Bot):
 
     # --- GATEWAY-ONLY PRESENCE HELPER (ZERO REST CALLS / NO 401 ON BOOT) ---
     async def _apply_presence(self):
-        st = discord.Status.online if self.status_mode in ("online", "vr") else discord.Status.dnd
-        self._connection._dlx_status = "online" if st == discord.Status.online else "dnd"
+        if self.is_closed():
+            return
+        st = discord.Status.online if self.status_mode == "online" else discord.Status.dnd
         try:
             sig = inspect.signature(self.change_presence).parameters
             if "edit_settings" in sig:
@@ -1215,7 +1169,8 @@ class DeluxeBot(commands.Bot):
             else:
                 await asyncio.wait_for(self.change_presence(status=st), timeout=10.0)
         except Exception as e:
-            print(f"[PRESENCE WARN] {type(e).__name__}: {e}", flush=True)
+            if not self.is_closed():
+                print(f"[PRESENCE WARN] {type(e).__name__}: {e}", flush=True)
 
     # --- ACCOUNT-SAFE PERMISSION CHECKS (STOPS 403 SPAM IN MUTED/LOCKED CHANNELS) ---
     def _can_send_in(self, channel) -> bool:
@@ -1283,7 +1238,6 @@ class DeluxeBot(commands.Bot):
         BOT_STATUS["accounts"][str(self.user.id)] = {
             "user": str(self.user),
             "status_mode": self.status_mode,
-            "platform": self._identified_platform,
             "slides": len(self.global_slides),
             "vault_img": bool(self.vault_default_url),
             "guard": f"font:{self.guard_font_preset}" if self.guard_mode == "font" else self.guard_mode,
@@ -1397,7 +1351,10 @@ class DeluxeBot(commands.Bot):
                 self.agent_note = str(loaded.get("agent_note") or "busy right now")
                 self.animate_enabled = bool(loaded.get("animate_enabled", False))
                 sm = loaded.get("status_mode", "dnd")
-                if sm in ("dnd", "online", "vr"):
+                if sm == "vr":
+                    self.status_mode = "dnd"
+                    self._schedule_persist()
+                elif sm in ("dnd", "online"):
                     self.status_mode = sm
 
             if not (merge_existing and self.vault_channel_id):
@@ -1429,6 +1386,8 @@ class DeluxeBot(commands.Bot):
 
     async def safe_call(self, coro_factory, retries: int = 3):
         for attempt in range(retries):
+            if self.is_closed():
+                return None
             await self.wait_rate_limit()
             try:
                 result = await asyncio.wait_for(coro_factory(), timeout=12.0)
@@ -1456,6 +1415,8 @@ class DeluxeBot(commands.Bot):
                         continue
                 return None
             except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
+                if self.is_closed() or type(e).__name__ == "SessionClosed" or "Session is closed" in str(e):
+                    return None
                 print(f"[DISCORD NET ERR] {type(e).__name__}: {e} (try {attempt + 1}/{retries})", flush=True)
                 if attempt < retries - 1:
                     await asyncio.sleep(1.5 * (attempt + 1))
@@ -1685,20 +1646,6 @@ class DeluxeBot(commands.Bot):
             self._state_loaded = True
             await self.restore_state()
 
-        # If restored status_mode requires a different IDENTIFY platform (desktop vs vr), switch cleanly once
-        needed_platform = "vr" if self.status_mode == "vr" else "desktop"
-        if needed_platform != self._identified_platform and self._token_ref:
-            print(
-                f"[STATUS SYNC] Re-identifying platform {self._identified_platform} -> {needed_platform} "
-                f"(mode={self.status_mode})...",
-                flush=True,
-            )
-            TOKEN_PLATFORM[self._token_ref] = needed_platform
-            self._force_reconnect = True
-            self._reconnect_delay = 2.0
-            await self.close()
-            return
-
         await self._apply_presence()
 
         if self.vc_target:
@@ -1712,7 +1659,7 @@ class DeluxeBot(commands.Bot):
         self._spawn(self._resubscribe_guilds())
         self._sync_status_counters()
         print(
-            f"[+] 24/7 Online [{self.status_mode.upper()}/{self._identified_platform}]: "
+            f"[+] 24/7 Online [{self.status_mode.upper()}]: "
             f"{self.user} ({self.user.id}) | RAM={get_rss_mb()}MB",
             flush=True,
         )
@@ -2743,8 +2690,16 @@ class DeluxeBot(commands.Bot):
 
         @self.command(aliases=["st", "presence"])
         async def status(ctx, mode: str = ""):
-            """^status dnd | ^status online (pc) | ^status vr (oculus)"""
+            """^status dnd (red) | ^status online (green PC) — instant, zero-reconnect, safe"""
             m = mode.lower().strip()
+            if m in ("vr", "oculus", "quest"):
+                return await self.flash_confirm(
+                    ctx.message,
+                    "VR MODE DISABLED (SAFETY)",
+                    "Discord revokes tokens (4004) on spoofed VR IDENTIFY packets. Use `^status dnd` or `^status online`.",
+                    delay=5.0,
+                )
+
             mode_map = {
                 "dnd": "dnd",
                 "red": "dnd",
@@ -2752,38 +2707,20 @@ class DeluxeBot(commands.Bot):
                 "pc": "online",
                 "green": "online",
                 "desktop": "online",
-                "vr": "vr",
-                "oculus": "vr",
-                "quest": "vr",
             }
             target = mode_map.get(m)
             if not target:
                 return await self.flash_confirm(
                     ctx.message,
                     f"STATUS • {self.status_mode.upper()}",
-                    "Use `^status dnd` (red), `^status online` (green PC), or `^status vr` (Oculus VR).",
+                    "Use `^status dnd` (red) or `^status online` (green PC).",
                     delay=4.0,
                 )
 
             self.status_mode = target
-            needed_platform = "vr" if target == "vr" else "desktop"
-            await self.persist_state()
-
-            if needed_platform != self._identified_platform and self._token_ref:
-                note = (
-                    "Reconnecting in 2s as **Meta Quest VR** (close Discord on PC/phone to see VR icon)."
-                    if target == "vr"
-                    else f"Reconnecting in 2s as **Desktop ({target.upper()})**."
-                )
-                await self.flash_confirm(ctx.message, f"STATUS → {target.upper()}", note, delay=2.2)
-                TOKEN_PLATFORM[self._token_ref] = needed_platform
-                self._force_reconnect = True
-                self._reconnect_delay = 2.0
-                await self.close()
-                return
-
+            self._schedule_persist()
             await self._apply_presence()
-            label = "DND (Red)" if target == "dnd" else ("Online (Green PC)" if target == "online" else "Meta Quest VR")
+            label = "DND (Red)" if target == "dnd" else "Online (Green PC)"
             await self.flash_confirm(ctx.message, "STATUS UPDATED", f"Switched to **{label}**.", delay=2.5)
 
         @self.command()
@@ -3237,7 +3174,7 @@ class DeluxeBot(commands.Bot):
             panel = (
                 f"{prefix}> **◈ ꜰᴏʀʙ1ᴅ ᴅᴇʟᴜxᴇ ᴘᴀɴᴇʟ (`^`)**\n"
                 "> ────────────────────\n"
-                "> **^status `dnd|online|vr`** — Switch red DND, green PC, or Oculus VR icon\n"
+                "> **^status `dnd|online`** — Switch red DND or green PC status\n"
                 "> **^agent on `[reason]`** / **^agent off** — FORBID AI AGENT\n"
                 "> **^vault** — Reply to an image to lock your vault image\n"
                 "> **^aislide** / **^aislideping** `@u1` — Lifetime text packer\n"
@@ -3275,7 +3212,6 @@ async def status_check(_):
             "ready": f"{ready_count}/{BOT_STATUS['total']}",
             "user": primary.get("user", "none"),
             "status_mode": primary.get("status_mode", "dnd"),
-            "platform": primary.get("platform", "desktop"),
             "slides": sum(a.get("slides", 0) for a in accounts),
             "vault_img": primary.get("vault_img", False),
             "guard": primary.get("guard", "off"),
@@ -3303,10 +3239,9 @@ async def global_gc_loop():
 async def run_bot(token: str):
     retry_delay = 45
     while True:
-        platform = TOKEN_PLATFORM.get(token, "desktop")
-        bot = DeluxeBot(token_ref=token, platform=platform)
+        bot = DeluxeBot()
         try:
-            print(f"[BOOT] Logging into Discord Gateway (platform={platform})...", flush=True)
+            print("[BOOT] Logging into Discord Gateway...", flush=True)
             await bot.start(token)
             if bot._force_reconnect:
                 wait = getattr(bot, "_reconnect_delay", 10.0)
@@ -3315,9 +3250,30 @@ async def run_bot(token: str):
                 continue
             return
         except discord.LoginFailure as e:
-            BOT_STATUS["last_error"] = f"LoginFailure: {str(e)[:120]}"
+            BOT_STATUS["last_error"] = "Invalid/revoked token — update DISCORD_TOKENS in Render"
             print(f"[!] Invalid token (not retrying): {e}", file=sys.stderr, flush=True)
+            try:
+                await bot.close()
+            except Exception:
+                pass
             return
+        except discord.ConnectionClosed as e:
+            if getattr(e, "code", None) == 4004:
+                BOT_STATUS["last_error"] = "Token revoked (4004) — update DISCORD_TOKENS in Render"
+                print(f"[!] Gateway 4004 Authentication failed (not retrying): {e}", file=sys.stderr, flush=True)
+                try:
+                    await bot.close()
+                except Exception:
+                    pass
+                return
+            BOT_STATUS["last_error"] = f"Gateway closed ({getattr(e, 'code', '?')}) — retrying in 20s"
+            print(f"[AUTO-RETRY] Gateway closed ({getattr(e, 'code', '?')}): {e}. Retrying in 20s...", file=sys.stderr, flush=True)
+            try:
+                await bot.close()
+            except Exception:
+                pass
+            await asyncio.sleep(20)
+            continue
         except discord.HTTPException as e:
             if e.status == 429 or e.status >= 500:
                 wait = retry_delay if e.status == 429 else 20
@@ -3392,8 +3348,8 @@ async def main():
     asyncio.create_task(global_gc_loop())
     await asyncio.gather(*(run_bot(t) for t in tokens))
 
-    print("[FATAL] All bot runners exited. Restarting container in 20s...", file=sys.stderr, flush=True)
-    await asyncio.sleep(20)
+    print("[FATAL] All bot runners exited (update DISCORD_TOKENS if 4004). Sleeping 300s...", file=sys.stderr, flush=True)
+    await asyncio.sleep(300)
     raise SystemExit(1)
 
 
