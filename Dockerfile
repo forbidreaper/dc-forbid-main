@@ -4,7 +4,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends git \
     && rm -rf /var/lib/apt/lists/*
 
 RUN pip install --no-cache-dir \
-    "git+https://github.com/dolfies/discord.py-self.git@f3301d9a0a8561885c926a98524db37734b4cf67" \
+    "git+https://github.com/dolfies/discord.py-self.git" \
     aiohttp
 
 FROM python:3.11-slim
