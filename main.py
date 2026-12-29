@@ -8,6 +8,7 @@ import logging
 import os
 import random
 import re
+import signal
 import sys
 import time
 import traceback
@@ -409,11 +410,11 @@ MIX_GUARD_FONTS = ("sym", "bold", "bolditalic", "smallcaps", "serif", "mono")
 
 GUARD_SYMBOL_MAP = {
     "a": "@", "c": "¢", "e": "3", "i": "1", "o": "0",
-    "s": "$", "t": "†", "u": "*", "x": "×", "y": "¥",
+    "s": "$", "t": "†", "u": "µ", "x": "×", "y": "¥",
 }
 
 AISLIDE_SYMBOL_MAP = {
-    "a": "@", "e": "3", "i": "1", "o": "0", "s": "$", "t": "†", "u": "*",
+    "a": "@", "e": "3", "i": "1", "o": "0", "s": "$", "t": "†", "u": "µ",
 }
 
 PROTECT_WORDS = {
@@ -649,7 +650,7 @@ def _symbolize_token_normal(tok: str, max_swaps: int) -> str:
 
     res = "".join(out)
     if swaps == 0 and any(c.isalpha() for c in tok) and len(chars) >= 3:
-        res = f"{chars[0]}\u200b*{''.join(chars[1:])}"
+        res = _insert_zw_breaks(tok)
     elif "\u200b" not in res and len(res) >= 2:
         res = res[0] + "\u200b" + res[1:]
     return res
@@ -1160,6 +1161,8 @@ class DeluxeBot(commands.Bot):
         super().__init__(**bot_kwargs)
 
         self.status_mode: str = "dnd"
+        # Optional stylish Discord markdown on AI slide roasts: "off" (default), "bold" (**), "italic" (*), "bolditalic" (***)
+        self.slide_markdown: str = "off"
 
         self.bg_tasks: set[asyncio.Task] = set()
         self.rate_limit_until: float = 0.0
@@ -1168,6 +1171,7 @@ class DeluxeBot(commands.Bot):
         self._force_reconnect: bool = False
         self._reconnect_delay: float = 10.0
         self._loop_tick: int = 0
+        self._not_ready_ticks: int = 0
         self._persist_debounce_task: asyncio.Task | None = None
 
         # GLOBAL lifetime slide registry + swarm-proof round-robin state
@@ -1228,7 +1232,10 @@ class DeluxeBot(commands.Bot):
     async def process_commands(self, message: discord.Message):
         if not self.user or message.author.id != self.user.id:
             return
-        print(f"[CMD] {message.content[:60]} (ch={message.channel.id})", flush=True)
+        raw = message.content[1:].strip()
+        cmd_word = raw.split(None, 1)[0].lower() if raw else ""
+        if cmd_word in self.all_commands:
+            print(f"[CMD] {message.content[:60]} (ch={message.channel.id})", flush=True)
         await super().process_commands(message)
 
     # --- GATEWAY-ONLY PRESENCE HELPER (ZERO REST CALLS / NO 401 ON BOOT) ---
@@ -1316,6 +1323,7 @@ class DeluxeBot(commands.Bot):
         BOT_STATUS["accounts"][str(self.user.id)] = {
             "user": str(self.user),
             "status_mode": self.status_mode,
+            "slide_style": self.slide_markdown,
             "slides": len(self.global_slides),
             "reacts": sum(len(m) for m in self.active_reacts.values()),
             "vault_img": bool(self.vault_default_url),
@@ -1372,6 +1380,7 @@ class DeluxeBot(commands.Bot):
             "agent_note": self.agent_note,
             "animate_enabled": self.animate_enabled,
             "status_mode": self.status_mode,
+            "slide_markdown": self.slide_markdown,
         }
         await state_store.save(f"state:{self.user.id}", snapshot)
 
@@ -1447,6 +1456,9 @@ class DeluxeBot(commands.Bot):
                     self._schedule_persist()
                 elif sm in ("dnd", "online"):
                     self.status_mode = sm
+                s_md = loaded.get("slide_markdown", "off")
+                if s_md in ("off", "bold", "italic", "bolditalic"):
+                    self.slide_markdown = s_md
 
             raw_reacts = loaded.get("active_reacts") or {}
             if isinstance(raw_reacts, dict):
@@ -1725,27 +1737,6 @@ class DeluxeBot(commands.Bot):
         if event_type not in ("RESUMED", "READY"):
             self.last_dispatch_ts = time.monotonic()
 
-    async def _resubscribe_guilds(self):
-        """Subscribes only to message/typing events — disables activities & member updates to save RAM & BW."""
-        for g in list(self.guilds):
-            sub = getattr(g, "subscribe", None)
-            if callable(sub):
-                try:
-                    sig = inspect.signature(sub).parameters
-                    kwargs = {}
-                    if "typing" in sig:
-                        kwargs["typing"] = False
-                    if "activities" in sig:
-                        kwargs["activities"] = False
-                    if "member_updates" in sig:
-                        kwargs["member_updates"] = False
-                    if "threads" in sig:
-                        kwargs["threads"] = False
-                    await sub(**kwargs)
-                except Exception:
-                    pass
-                await asyncio.sleep(0.5)
-
     async def _check_zombie_resume(self, resumed_at: float):
         await asyncio.sleep(90)
         if not self.is_closed() and self.guilds and self.last_dispatch_ts < resumed_at:
@@ -1774,7 +1765,6 @@ class DeluxeBot(commands.Bot):
 
         if not self.keep_online_loop.is_running():
             self.keep_online_loop.start()
-        self._spawn(self._resubscribe_guilds())
         gc.collect()
         if _libc is not None:
             try:
@@ -1808,7 +1798,6 @@ class DeluxeBot(commands.Bot):
         if self.vc_target:
             self._vc_attempts = 0
             await self.join_vc_raw(*self.vc_target)
-        self._spawn(self._resubscribe_guilds())
         self._spawn(self._check_zombie_resume(time.monotonic()))
 
     async def on_voice_state_update(self, member, before, after):
@@ -1896,10 +1885,11 @@ class DeluxeBot(commands.Bot):
         try:
             self._loop_tick += 1
             if self.is_ready():
+                self._not_ready_ticks = 0
                 if state_store.enabled and not self._state_restore_ok:
                     await self.restore_state(merge_existing=True)
 
-                if self._loop_tick % 6 == 0:
+                if self._loop_tick % 12 == 0:
                     await self._apply_presence()
 
                 if self.vc_target:
@@ -1909,6 +1899,15 @@ class DeluxeBot(commands.Bot):
                     in_vc = bool(me and me.voice and me.voice.channel and me.voice.channel.id == c_id)
                     if guild is None or not in_vc:
                         await self.join_vc_raw(g_id, c_id)
+            elif not self.is_closed():
+                self._not_ready_ticks += 1
+                if self._not_ready_ticks >= 3:
+                    print("[WATCHDOG] Gateway stalled (not ready for 15m) — forcing fresh login...", flush=True)
+                    self._not_ready_ticks = 0
+                    self._force_reconnect = True
+                    self._reconnect_delay = 10.0
+                    await self.close()
+                    return
 
             now = time.time()
             for key in [k for k, ts in self.agent_last_reply_ts.items() if now - ts > 300]:
@@ -2610,6 +2609,12 @@ class DeluxeBot(commands.Bot):
 
         style_variant = random.choice(ROAST_STYLE_POOL)
         styled_roast = style_roast_text(raw_roast, force_caps=is_caps, style_variant=style_variant)
+        if self.slide_markdown == "bold":
+            styled_roast = "\n".join(f"**{ln}**" if ln.strip() else ln for ln in styled_roast.split("\n"))
+        elif self.slide_markdown == "italic":
+            styled_roast = "\n".join(f"*{ln}*" if ln.strip() else ln for ln in styled_roast.split("\n"))
+        elif self.slide_markdown == "bolditalic":
+            styled_roast = "\n".join(f"***{ln}***" if ln.strip() else ln for ln in styled_roast.split("\n"))
 
         ping = ""
         if slide.get("ping_enabled") and random.random() < 0.35:
@@ -2930,6 +2935,42 @@ class DeluxeBot(commands.Bot):
             await self._apply_presence()
             label = "DND (Red)" if target == "dnd" else "Online (Green PC)"
             await self.flash_confirm(ctx.message, "STATUS UPDATED", f"Switched to **{label}**.", delay=1.8)
+
+
+        @self.command(aliases=["roaststyle", "sstyle"])
+        async def slidestyle(ctx, mode: str = ""):
+            """^slidestyle on (**) | italic (*) | bolditalic (***) | off — toggles markdown style on AI slides without touching safety symbols"""
+            m = mode.lower().strip()
+            mode_map = {
+                "on": "bold",
+                "bold": "bold",
+                "**": "bold",
+                "italic": "italic",
+                "*": "italic",
+                "bolditalic": "bolditalic",
+                "***": "bolditalic",
+                "off": "off",
+                "plain": "off",
+                "none": "off",
+            }
+            target = mode_map.get(m)
+            if not target:
+                return await self.flash_confirm(
+                    ctx.message,
+                    f"SLIDE STYLE • {self.slide_markdown.upper()}",
+                    "Use `^slidestyle on` (stylish `**bold**`), `^slidestyle italic`, `^slidestyle bolditalic`, or `^slidestyle off`.",
+                    delay=3.5,
+                )
+
+            self.slide_markdown = target
+            self._schedule_persist()
+            preview = {
+                "bold": "**stylish bold ON** (safety symbols intact)",
+                "italic": "*stylish italic ON* (safety symbols intact)",
+                "bolditalic": "***stylish bold-italic ON*** (safety symbols intact)",
+                "off": "OFF — clean plain text + safety symbols only (zero `*` markdown)",
+            }[target]
+            await self.flash_confirm(ctx.message, "SLIDE STYLE UPDATED", preview, delay=2.2)
 
         @self.command()
         async def testai(ctx):
@@ -3386,6 +3427,7 @@ class DeluxeBot(commands.Bot):
                 "> **^aislideimage** / **^aislideimageping** `@u1` — Packer + vault image\n"
                 "> **^aislidesmart** / **^aislidesmartping** `@u1` — Image ONLY if target posts media\n"
                 "> **^slides** / **^unslide `@u1`** / **^unslideall** — Manage lifetime targets\n"
+                "> **^slidestyle `on|off`** — Toggle stylish `**bold**` on AI slides (off by default)\n"
                 "> **^autoreact `[@u]` `<e1>`** / **^unautoreact** — Auto-react\n"
                 "> **^animate** / **^unanimate** — Live 9-font message morph\n"
                 "> **^aura `<text>`** — Luxury framed typographic drop\n"
@@ -3416,6 +3458,7 @@ async def status_check(_):
             "ready": f"{ready_count}/{BOT_STATUS['total']}",
             "user": primary.get("user", "none"),
             "status_mode": primary.get("status_mode", "dnd"),
+            "slide_style": primary.get("slide_style", "off"),
             "slides": sum(a.get("slides", 0) for a in accounts),
             "reacts": sum(a.get("reacts", 0) for a in accounts),
             "vault_img": primary.get("vault_img", False),
@@ -3525,6 +3568,15 @@ async def main():
     logging.basicConfig(level=logging.WARNING, stream=sys.stdout, format="[%(name)s] %(levelname)s: %(message)s")
     logging.getLogger("discord.http").setLevel(logging.WARNING)
     sync_lock = asyncio.Lock()
+
+    shutdown_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, shutdown_event.set)
+        except NotImplementedError:
+            pass
+
     connector = aiohttp.TCPConnector(
         limit=10,
         limit_per_host=5,
@@ -3542,21 +3594,51 @@ async def main():
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
     print(f"[WEB] Listening on port {PORT}", flush=True)
 
-    await sync_groq_models()
+    gc_task = asyncio.create_task(global_gc_loop())
+    bot_tasks: list[asyncio.Task] = []
 
-    tokens = [t.strip() for t in RAW_TOKENS.split(",") if t.strip()]
-    BOT_STATUS["total"] = len(tokens)
-    if not tokens:
-        BOT_STATUS["last_error"] = "DISCORD_TOKENS is empty"
-        raise RuntimeError("Missing DISCORD_TOKENS environment variable")
+    try:
+        await sync_groq_models()
 
-    asyncio.create_task(global_gc_loop())
-    await asyncio.gather(*(run_bot(t) for t in tokens))
+        tokens = [t.strip() for t in RAW_TOKENS.split(",") if t.strip()]
+        BOT_STATUS["total"] = len(tokens)
+        if not tokens:
+            BOT_STATUS["last_error"] = "DISCORD_TOKENS is empty — add token in Render Environment"
+            print("[STANDBY] DISCORD_TOKENS is empty. Waiting in standby mode...", flush=True)
+        else:
+            bot_tasks = [asyncio.create_task(run_bot(t)) for t in tokens]
+            gather_fut = asyncio.gather(*bot_tasks, return_exceptions=True)
+            wait_stop = asyncio.create_task(shutdown_event.wait())
+            done, _ = await asyncio.wait({gather_fut, wait_stop}, return_when=asyncio.FIRST_COMPLETED)
+            if not wait_stop.done():
+                wait_stop.cancel()
+            if gather_fut in done and not shutdown_event.is_set():
+                print(
+                    "[STANDBY] All bot runners stopped (update DISCORD_TOKENS in Render to restart). "
+                    "HTTP server stays alive — zero crash loops.",
+                    flush=True,
+                )
 
-    print("[FATAL] All bot runners exited (update DISCORD_TOKENS if 4004). Sleeping 300s...", file=sys.stderr, flush=True)
-    await asyncio.sleep(300)
-    raise SystemExit(1)
+        if not shutdown_event.is_set():
+            await shutdown_event.wait()
+    finally:
+        gc_task.cancel()
+        for t in bot_tasks:
+            if not t.done():
+                t.cancel()
+        if bot_tasks:
+            await asyncio.gather(*bot_tasks, return_exceptions=True)
+        try:
+            await gc_task
+        except asyncio.CancelledError:
+            pass
+        if http_session and not http_session.closed:
+            await http_session.close()
+        await runner.cleanup()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
