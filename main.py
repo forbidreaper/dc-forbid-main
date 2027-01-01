@@ -12,7 +12,8 @@ import signal
 import sys
 import time
 import traceback
-from collections import deque
+from collections import OrderedDict, deque
+from urllib.parse import unquote, urlsplit
 import aiohttp
 import discord
 from discord.ext import commands, tasks
@@ -23,6 +24,15 @@ try:
     _libc = ctypes.CDLL("libc.so.6")
 except Exception:
     _libc = None
+
+
+def trim_memory():
+    gc.collect()
+    if _libc is not None:
+        try:
+            _libc.malloc_trim(0)
+        except Exception:
+            pass
 
 
 def get_rss_mb() -> float:
@@ -46,12 +56,24 @@ GROQ_API_KEYS: list[str] = [
 GROQ_API_KEY = GROQ_API_KEYS[0] if GROQ_API_KEYS else ""
 PORT = int(os.getenv("PORT", 8080))
 
+# Direct-first, Backup-Only Proxy Pool (comma/newline/semicolon separated: http://user:pass@ip:port)
+RAW_PROXIES = ",".join(
+    p for p in (os.getenv("DISCORD_PROXIES", ""), os.getenv("DISCORD_PROXY", "")) if p.strip()
+)
+LOW_BW_MODE = os.getenv("LOW_BW_MODE", "0").strip().lower() in ("1", "true", "yes", "on")
+AUTO_FAILBACK_DIRECT_DEFAULT = os.getenv("AUTO_FAILBACK_DIRECT", "1").strip().lower() not in ("0", "false", "no", "off")
+
+# Soft & self-heal RAM thresholds for Render Free 512MB container
+RAM_SOFT_TRIM_MB = 320.0
+RAM_RECYCLE_MB = 420.0
+
 # Optional zero-dependency Upstash Redis REST persistence (survives Render restarts)
 UPSTASH_REST_URL = os.getenv("UPSTASH_REDIS_REST_URL", "").strip().strip('"').strip("'").rstrip("/")
 UPSTASH_REST_TOKEN = os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip().strip('"').strip("'")
 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models"
+DISCORD_GATEWAY_PROBE_URL = "https://discord.com/api/v9/gateway"
 
 BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -70,6 +92,8 @@ GUARD_MODELS: list[str] = []
 VISION_MODEL: str = ""
 GROQ_COOLDOWN_UNTIL: dict[tuple[int, str], float] = {}
 GROQ_KEY_DEAD_UNTIL: dict[int, float] = {}
+GROQ_ROAST_REFUSAL_STREAK: dict[tuple[int, str], int] = {}
+GROQ_ROAST_REFUSAL_UNTIL: dict[tuple[int, str], float] = {}
 
 NON_CHAT_FILTERS = (
     "whisper", "tts", "playai", "orpheus", "guard", "safeguard",
@@ -81,6 +105,7 @@ VAULT_CACHE_DIR = "/tmp/dlx_media"
 os.makedirs(VAULT_CACHE_DIR, exist_ok=True)
 http_session: aiohttp.ClientSession | None = None
 sync_lock: asyncio.Lock | None = None
+ACTIVE_BOTS: set["DeluxeBot"] = set()
 
 BOT_STATUS = {
     "ready_ids": set(),
@@ -88,7 +113,260 @@ BOT_STATUS = {
     "accounts": {},
     "persistence": "upstash-rest" if (UPSTASH_REST_URL and UPSTASH_REST_TOKEN) else "note-fallback",
     "last_error": "connecting...",
+    "route": "DIRECT",
+    "proxies_ready": 0,
+    "direct_cooldown_s": 0,
+    "auto_failback": AUTO_FAILBACK_DIRECT_DEFAULT,
 }
+
+
+# --- 2027 PRIME EDITION: DIRECT-FIRST BACKUP-ONLY ROUTE & FAILOVER MANAGER ---
+def parse_proxy_url(raw: str) -> tuple[str, aiohttp.BasicAuth | None, str] | None:
+    s = (raw or "").strip().strip('"').strip("'")
+    if not s:
+        return None
+    if "://" not in s:
+        s = f"http://{s}"
+    try:
+        parts = urlsplit(s)
+        scheme = (parts.scheme or "http").lower()
+        if scheme not in ("http", "https") or not parts.hostname:
+            return None
+        host = parts.hostname
+        port = parts.port
+        host_port = f"{host}:{port}" if port else host
+        clean_url = f"{scheme}://{host_port}"
+        auth = None
+        if parts.username is not None:
+            auth = aiohttp.BasicAuth(unquote(parts.username), unquote(parts.password or ""))
+        return clean_url, auth, host_port
+    except Exception:
+        return None
+
+
+def load_proxy_pool(raw_env: str) -> list[dict]:
+    pool: list[dict] = []
+    seen: set[str] = set()
+    for chunk in re.split(r"[\s,;]+", raw_env or ""):
+        parsed = parse_proxy_url(chunk)
+        if not parsed:
+            continue
+        clean_url, auth, host_port = parsed
+        key = f"{clean_url}|{auth.login if auth else ''}"
+        if key in seen:
+            continue
+        seen.add(key)
+        pool.append({
+            "url": clean_url,
+            "auth": auth,
+            "host_port": host_port,
+        })
+    return pool
+
+
+class RouteManager:
+    """
+    Direct-first, sticky backup-only proxy manager.
+    Index -1 = DIRECT (Render Singapore). Index 0..N-1 = Backup proxies from DISCORD_PROXIES.
+    Zero per-request IP hopping; only fails over when a route actually hits Cloudflare 429 or dies.
+    """
+
+    def __init__(self, raw_proxies: str):
+        self.proxies: list[dict] = load_proxy_pool(raw_proxies)
+        self.cooldown_until: dict[int, float] = {}
+        self.active_idx: int = -1
+        self.forced_next_idx: int | None = None
+        self.auto_failback: bool = AUTO_FAILBACK_DIRECT_DEFAULT
+        self.direct_confirmed_clean: bool = False
+        self._last_direct_probe_ts: float = 0.0
+
+    def label_for(self, idx: int) -> str:
+        if idx == -1:
+            return "DIRECT"
+        if 0 <= idx < len(self.proxies):
+            return f"PROXY #{idx + 1} ({self.proxies[idx]['host_port']})"
+        return "DIRECT"
+
+    def route_tuple(self, idx: int) -> tuple[str | None, aiohttp.BasicAuth | None]:
+        if 0 <= idx < len(self.proxies):
+            p = self.proxies[idx]
+            return p["url"], p["auth"]
+        return None, None
+
+    def is_blocked(self, idx: int, now: float | None = None) -> bool:
+        t = time.monotonic() if now is None else now
+        return t < self.cooldown_until.get(idx, 0.0)
+
+    def remaining_cooldown(self, idx: int, now: float | None = None) -> int:
+        t = time.monotonic() if now is None else now
+        return max(0, int(self.cooldown_until.get(idx, 0.0) - t))
+
+    def mark_blocked(self, idx: int, duration: float, reason: str = "429"):
+        dur = max(60.0, min(float(duration), 43200.0))
+        until = time.monotonic() + dur
+        prev = self.cooldown_until.get(idx, 0.0)
+        if until > prev:
+            self.cooldown_until[idx] = until
+        if idx == -1:
+            self.direct_confirmed_clean = False
+        self.sync_status()
+        print(f"[ROUTE PARKED] {self.label_for(idx)} parked for {dur:.0f}s ({reason})", flush=True)
+
+    def mark_clean(self, idx: int):
+        self.cooldown_until.pop(idx, None)
+        if idx == -1:
+            self.direct_confirmed_clean = True
+        self.sync_status()
+
+    def ready_proxy_count(self) -> int:
+        now = time.monotonic()
+        return sum(1 for i in range(len(self.proxies)) if not self.is_blocked(i, now))
+
+    def sync_status(self):
+        BOT_STATUS["route"] = self.label_for(self.active_idx)
+        BOT_STATUS["proxies_ready"] = self.ready_proxy_count()
+        BOT_STATUS["direct_cooldown_s"] = self.remaining_cooldown(-1)
+        BOT_STATUS["auto_failback"] = self.auto_failback
+
+    def request_route(self, target_idx: int):
+        """Schedules an explicit manual switch (e.g. ^route direct or ^route next)."""
+        self.cooldown_until.pop(target_idx, None)
+        self.forced_next_idx = target_idx
+
+    def next_backup_idx(self) -> int | None:
+        if not self.proxies:
+            return None
+        now = time.monotonic()
+        n = len(self.proxies)
+        start = 0 if self.active_idx < 0 else (self.active_idx + 1) % n
+        for offset in range(n):
+            cand = (start + offset) % n
+            if not self.is_blocked(cand, now):
+                return cand
+        return start
+
+    async def probe_route(self, idx: int) -> tuple[bool, float, str]:
+        """Lightweight ~1 KB unauthenticated Gateway probe. Never touches user token."""
+        if not http_session or http_session.closed:
+            return True, 0.0, "no_session"
+        proxy_url, proxy_auth = self.route_tuple(idx)
+        try:
+            async with http_session.get(
+                DISCORD_GATEWAY_PROBE_URL,
+                headers={"User-Agent": BROWSER_UA},
+                proxy=proxy_url,
+                proxy_auth=proxy_auth,
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                if resp.status == 200:
+                    self.mark_clean(idx)
+                    return True, 0.0, "OK"
+                if resp.status == 429:
+                    ra = resp.headers.get("Retry-After") or resp.headers.get("X-RateLimit-Reset-After")
+                    try:
+                        wait_s = float(ra) if ra else 1800.0
+                    except (TypeError, ValueError):
+                        wait_s = 1800.0
+                    wait_s = max(120.0, min(wait_s + 15.0, 43200.0))
+                    return False, wait_s, f"Cloudflare HTTP 429 ({wait_s:.0f}s)"
+                if resp.status in (402, 407):
+                    return False, 3600.0, f"Proxy HTTP {resp.status} (quota/auth)"
+                if resp.status >= 500:
+                    return False, 120.0, f"HTTP {resp.status}"
+                return False, 600.0, f"HTTP {resp.status}"
+        except Exception as e:
+            return False, 600.0, f"{type(e).__name__}: {str(e)[:80]}"
+
+    async def select_clean_route(self) -> tuple[int, float]:
+        """
+        Returns (chosen_idx, sleep_before_retry).
+        If sleep_before_retry > 0, all routes are currently parked and caller should sleep then retry.
+        Always prefers DIRECT first when clean, then sticky healthy backup proxy.
+        """
+        now = time.monotonic()
+
+        candidates: list[int] = []
+        if self.forced_next_idx is not None:
+            f_idx = self.forced_next_idx
+            self.forced_next_idx = None
+            candidates.append(f_idx)
+
+        # Always prefer DIRECT first if not blocked
+        if -1 not in candidates and not self.is_blocked(-1, now):
+            candidates.append(-1)
+
+        # Then keep sticky active proxy first if currently healthy, followed by other unblocked backups
+        if 0 <= self.active_idx < len(self.proxies) and self.active_idx not in candidates:
+            if not self.is_blocked(self.active_idx, now):
+                candidates.append(self.active_idx)
+        for i in range(len(self.proxies)):
+            if i not in candidates and not self.is_blocked(i, now):
+                candidates.append(i)
+
+        for idx in candidates:
+            ok, wait_s, detail = await self.probe_route(idx)
+            if ok:
+                self.active_idx = idx
+                self.sync_status()
+                return idx, 0.0
+            self.mark_blocked(idx, wait_s, reason=detail)
+
+        # All routes are parked — compute soonest unblock time
+        all_idxs = [-1] + list(range(len(self.proxies)))
+        soonest_idx = min(all_idxs, key=lambda i: self.cooldown_until.get(i, 0.0))
+        wait_rem = max(30.0, self.cooldown_until.get(soonest_idx, now + 60.0) - now)
+        self.sync_status()
+        return soonest_idx, wait_rem
+
+    async def maybe_probe_direct_recovery(self) -> bool:
+        """Called from keep_online_loop while on a backup proxy: checks Direct every 30 min (~1 KB)."""
+        if self.active_idx == -1:
+            return False
+        now = time.monotonic()
+        if self.is_blocked(-1, now):
+            return False
+        if (now - self._last_direct_probe_ts) < 1800.0:
+            return False
+        self._last_direct_probe_ts = now
+        ok, wait_s, detail = await self.probe_route(-1)
+        if ok:
+            print("[ROUTE RECOVERY] DIRECT (Render Singapore) is CLEAN again!", flush=True)
+            return True
+        self.mark_blocked(-1, wait_s, reason=f"recovery probe: {detail}")
+        return False
+
+
+route_mgr = RouteManager(RAW_PROXIES)
+
+
+class Cloudflare429LogHandler(logging.Handler):
+    """
+    Catches discord.py-self's silent multi-hour Cloudflare 429 sleep logs in real time
+    and triggers immediate failover to the next clean route instead of freezing for 8+ hours.
+    """
+
+    RETRY_RE = re.compile(r"Retrying in\s+([\d.]+)\s+seconds", re.IGNORECASE)
+
+    def emit(self, record: logging.LogRecord):
+        try:
+            msg = record.getMessage()
+        except Exception:
+            return
+        low = msg.lower()
+        is_cf = "cloudflare rate limit" in low
+        is_429_long = "responded with 429" in low or is_cf
+        if not is_429_long:
+            return
+        m = self.RETRY_RE.search(msg)
+        wait_s = float(m.group(1)) if m else 1800.0
+        if not is_cf and wait_s < 120.0:
+            return
+
+        for bot in list(ACTIVE_BOTS):
+            try:
+                bot.trigger_route_failover(wait_s, reason=f"discord.http 429 ({wait_s:.0f}s)")
+            except Exception:
+                pass
 
 
 def _park_groq_key(key_idx: int, duration: float = 86400.0, reason: str = "restricted"):
@@ -483,7 +761,6 @@ STOPWORDS = {
     "nahi", "mat", "tha", "thi", "the", "koi", "sab", "bas", "hum", "tum", "main"
 }
 
-
 CUSTOM_EMOJI_RE = re.compile(r"<a?:[A-Za-z0-9_]+:\d{17,20}>")
 
 
@@ -833,12 +1110,15 @@ def has_active_groq_model(mode: str = "roast") -> bool:
         for ki in range(len(GROQ_API_KEYS)):
             if _is_groq_key_dead(ki, now):
                 continue
-            if now >= GROQ_COOLDOWN_UNTIL.get((ki, model), 0.0):
-                return True
+            if now < GROQ_COOLDOWN_UNTIL.get((ki, model), 0.0):
+                continue
+            if mode == "roast" and now < GROQ_ROAST_REFUSAL_UNTIL.get((ki, model), 0.0):
+                continue
+            return True
     return False
 
 
-# --- LIVE GROQ MODEL AUTO-SYNC & MULTI-KEY COOLDOWN ENGINE ---
+# --- LIVE GROQ MODEL AUTO-SYNC & MULTI-KEY COOLDOWN + ROAST BREAKER ENGINE ---
 async def sync_groq_models() -> tuple[bool, str]:
     global ROAST_MODELS, GUARD_MODELS, VISION_MODEL
     if not GROQ_API_KEYS:
@@ -998,6 +1278,8 @@ async def groq_chat_messages(
                 continue
             if now < GROQ_COOLDOWN_UNTIL.get((key_idx, model), 0.0):
                 continue
+            if mode == "roast" and now < GROQ_ROAST_REFUSAL_UNTIL.get((key_idx, model), 0.0):
+                continue
 
             payload = _build_groq_payload(model, messages, max_tokens, temp, mode=mode)
             headers = {**GROQ_BASE_HEADERS, "Authorization": f"Bearer {api_key}"}
@@ -1021,12 +1303,26 @@ async def groq_chat_messages(
                                 matched_marker = _match_refusal(text)
                                 if matched_marker:
                                     last_err = f"Refusal ({matched_marker}) on {model}"
-                                    print(f"[GROQ REFUSAL] {model} matched '{matched_marker}': {text[:90]}", flush=True)
+                                    rkey = (key_idx, model)
+                                    streak = GROQ_ROAST_REFUSAL_STREAK.get(rkey, 0) + 1
+                                    GROQ_ROAST_REFUSAL_STREAK[rkey] = streak
+                                    threshold = 2 if "gpt-oss" in model.lower() else 3
+                                    if streak >= threshold:
+                                        GROQ_ROAST_REFUSAL_UNTIL[rkey] = time.monotonic() + 900.0
+                                        GROQ_ROAST_REFUSAL_STREAK[rkey] = 0
+                                        print(
+                                            f"[GROQ ROAST BREAKER] Parked {model}#k{key_idx + 1} for 900s "
+                                            f"after {streak} refusals (saves bandwidth)",
+                                            flush=True,
+                                        )
+                                    else:
+                                        print(f"[GROQ REFUSAL] {model} matched '{matched_marker}': {text[:90]}", flush=True)
                                     break
                                 if re.search(r"forb[1i]d", text, re.IGNORECASE) or SELF_ROAST_RE.search(text):
                                     last_err = f"Blocked FORBID mention on {model}"
                                     print(f"[GROQ SELF-ROAST BLOCK] {model}: {text[:90]}", flush=True)
                                     break
+                                GROQ_ROAST_REFUSAL_STREAK.pop((key_idx, model), None)
                             return text, model, ""
                         else:
                             body = (await resp.text())[:220].replace("\n", " ")
@@ -1139,9 +1435,32 @@ def get_scan_url(att: discord.Attachment) -> str | None:
     return None
 
 
-# --- MULTI-TOKEN DELUXE ENGINE ---
+def _http_supports_param(param_name: str) -> bool:
+    try:
+        http_cls = getattr(getattr(discord, "http", None), "HTTPClient", None)
+        if http_cls is not None:
+            params = inspect.signature(http_cls.__init__).parameters
+            if param_name in params:
+                return True
+    except Exception:
+        pass
+    try:
+        c_params = inspect.signature(discord.Client.__init__).parameters
+        if param_name in c_params:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+# --- MULTI-TOKEN DELUXE ENGINE (2027 PRIME EDITION) ---
 class DeluxeBot(commands.Bot):
-    def __init__(self):
+    def __init__(self, route_idx: int = -1):
+        self.route_idx: int = route_idx
+        self._start_task: asyncio.Task | None = None
+        self._failover_triggered: bool = False
+
+        proxy_url, proxy_auth = route_mgr.route_tuple(route_idx)
         bot_kwargs: dict = {
             "command_prefix": "^",
             "self_bot": True,
@@ -1151,6 +1470,7 @@ class DeluxeBot(commands.Bot):
             "max_messages": 10,
         }
         init_params = inspect.signature(commands.Bot.__init__).parameters
+        client_params = inspect.signature(discord.Client.__init__).parameters
         if "intents" in init_params and hasattr(discord, "Intents"):
             bot_kwargs["intents"] = discord.Intents.all()
         if "member_cache_flags" in init_params and hasattr(discord, "MemberCacheFlags"):
@@ -1158,7 +1478,25 @@ class DeluxeBot(commands.Bot):
             if hasattr(flags, "voice"):
                 flags.voice = True
             bot_kwargs["member_cache_flags"] = flags
-        super().__init__(**bot_kwargs)
+        if _http_supports_param("max_ratelimit_timeout"):
+            bot_kwargs["max_ratelimit_timeout"] = 60.0
+        if proxy_url and _http_supports_param("proxy"):
+            bot_kwargs["proxy"] = proxy_url
+            if proxy_auth and _http_supports_param("proxy_auth"):
+                bot_kwargs["proxy_auth"] = proxy_auth
+        if LOW_BW_MODE and (
+            "guild_subscriptions" in client_params
+            or "guild_subscriptions" in init_params
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in client_params.values())
+        ):
+            bot_kwargs["guild_subscriptions"] = False
+
+        try:
+            super().__init__(**bot_kwargs)
+        except TypeError:
+            bot_kwargs.pop("guild_subscriptions", None)
+            bot_kwargs.pop("max_ratelimit_timeout", None)
+            super().__init__(**bot_kwargs)
 
         self.status_mode: str = "dnd"
         # Optional stylish Discord markdown on AI slide roasts: "off" (default), "bold" (**), "italic" (*), "bolditalic" (***)
@@ -1202,7 +1540,7 @@ class DeluxeBot(commands.Bot):
         self.guard_mode: str = "off"
         self.guard_font_preset: str = "sym"
 
-        # Reference-counted tracker so ^guard / ^animate don't hijack ^agent or ^aislide replies
+        # Reference-counted tracker so ^guard / ^animate don't hijack ^agent, ^aislide, or vault drops
         self.internal_outgoing: dict[str, int] = {}
 
         # Live Font-Morph ^animate state
@@ -1223,11 +1561,46 @@ class DeluxeBot(commands.Bot):
         self.agent_msg_ids: deque[int] = deque(maxlen=150)
         self.agent_contacts: list[str] = []
 
-        # Snipe / EditSnipe caches (capped at 20 channels for ultra-low RAM)
+        # Snipe / EditSnipe caches + Global ^snipe @user Vault Watch (ultra-low RAM)
         self.sniped_msgs: dict[int, dict] = {}
         self.edit_sniped_msgs: dict[int, dict] = {}
+        self.snipe_watch_users: dict[int, str] = {}               # uid -> display_name (persisted in Upstash)
+        self.snipe_watch_cache: OrderedDict[int, dict] = OrderedDict()  # msg_id -> compact record (max 150)
+        self._sniped_dropped_ids: deque[int] = deque(maxlen=120)
 
         self._register_commands()
+
+    def trigger_route_failover(self, wait_s: float, reason: str = "Cloudflare 429"):
+        """Immediately aborts a frozen route/login and hands off to RouteManager."""
+        if self._failover_triggered:
+            return
+        self._failover_triggered = True
+        route_mgr.mark_blocked(self.route_idx, wait_s, reason=reason)
+        self._force_reconnect = True
+        self._reconnect_delay = 3.0
+        self.last_error = f"{route_mgr.label_for(self.route_idx)} hit 429 — failing over"
+        BOT_STATUS["last_error"] = self.last_error
+        self._sync_status_counters()
+        print(f"[FAILOVER] Aborting {route_mgr.label_for(self.route_idx)} ({reason})...", flush=True)
+        if self._start_task and not self._start_task.done():
+            self._start_task.cancel()
+        elif not self.is_closed():
+            self._spawn(self.close())
+
+    def soft_trim_caches(self):
+        """Stage 1 Anti-OOM trim: clears disposable RAM caches while staying online."""
+        self.sniped_msgs.clear()
+        self.edit_sniped_msgs.clear()
+        self.agent_history.clear()
+        self.slide_typing.clear()
+        self.slide_latest.clear()
+        for k in [k for k, lk in self.agent_locks.items() if not lk.locked()]:
+            self.agent_locks.pop(k, None)
+        while len(self.snipe_watch_cache) > 50:
+            self.snipe_watch_cache.popitem(last=False)
+        if len(self.internal_outgoing) > 30:
+            self.internal_outgoing.clear()
+        trim_memory()
 
     async def process_commands(self, message: discord.Message):
         if not self.user or message.author.id != self.user.id:
@@ -1297,6 +1670,7 @@ class DeluxeBot(commands.Bot):
         return task
 
     async def close(self):
+        ACTIVE_BOTS.discard(self)
         if self.keep_online_loop.is_running():
             self.keep_online_loop.cancel()
         if self.animate_task and not self.animate_task.done():
@@ -1316,16 +1690,20 @@ class DeluxeBot(commands.Bot):
         if self.user:
             BOT_STATUS["ready_ids"].discard(self.user.id)
         await super().close()
+        trim_memory()
 
     def _sync_status_counters(self):
+        route_mgr.sync_status()
         if not self.user:
             return
         BOT_STATUS["accounts"][str(self.user.id)] = {
             "user": str(self.user),
+            "route": route_mgr.label_for(self.route_idx),
             "status_mode": self.status_mode,
             "slide_style": self.slide_markdown,
             "slides": len(self.global_slides),
             "reacts": sum(len(m) for m in self.active_reacts.values()),
+            "snipe_watch": len(self.snipe_watch_users),
             "vault_img": bool(self.vault_default_url),
             "guard": f"font:{self.guard_font_preset}" if self.guard_mode == "font" else self.guard_mode,
             "agent": self.agent_enabled,
@@ -1367,9 +1745,13 @@ class DeluxeBot(commands.Bot):
         for ch_id, umap in list(self.active_reacts.items())[-30:]:
             if umap:
                 serialized_reacts[str(ch_id)] = {str(uid): list(emjs)[:5] for uid, emjs in umap.items() if emjs}
+        serialized_snipe_watch = {
+            str(uid): str(name)[:40] for uid, name in list(self.snipe_watch_users.items())[:30]
+        }
         snapshot = {
             "global_slides": serialized_slides,
             "active_reacts": serialized_reacts,
+            "snipe_watch_users": serialized_snipe_watch,
             "vc_target": list(self.vc_target) if self.vc_target else None,
             "vault_channel_id": self.vault_channel_id,
             "vault_default_url": self.vault_default_url,
@@ -1381,6 +1763,7 @@ class DeluxeBot(commands.Bot):
             "animate_enabled": self.animate_enabled,
             "status_mode": self.status_mode,
             "slide_markdown": self.slide_markdown,
+            "auto_failback": route_mgr.auto_failback,
         }
         await state_store.save(f"state:{self.user.id}", snapshot)
 
@@ -1459,6 +1842,8 @@ class DeluxeBot(commands.Bot):
                 s_md = loaded.get("slide_markdown", "off")
                 if s_md in ("off", "bold", "italic", "bolditalic"):
                     self.slide_markdown = s_md
+                if "auto_failback" in loaded:
+                    route_mgr.auto_failback = bool(loaded.get("auto_failback", True))
 
             raw_reacts = loaded.get("active_reacts") or {}
             if isinstance(raw_reacts, dict):
@@ -1485,6 +1870,16 @@ class DeluxeBot(commands.Bot):
                         restored_reacts.setdefault(cid, {}).update(umap)
                 self.active_reacts = restored_reacts
 
+            raw_sw = loaded.get("snipe_watch_users") or {}
+            if isinstance(raw_sw, dict):
+                restored_sw: dict[int, str] = {}
+                for u_str, uname in raw_sw.items():
+                    if str(u_str).isdigit():
+                        restored_sw[int(u_str)] = str(uname)[:40]
+                if merge_existing and self.snipe_watch_users:
+                    restored_sw.update(self.snipe_watch_users)
+                self.snipe_watch_users = restored_sw
+
             if not (merge_existing and self.vault_channel_id):
                 self.vault_channel_id = loaded.get("vault_channel_id")
             if not (merge_existing and self.vault_default_url):
@@ -1493,8 +1888,8 @@ class DeluxeBot(commands.Bot):
 
             print(
                 f"[STATE RESTORED] slides={len(self.global_slides)} reacts={sum(len(m) for m in self.active_reacts.values())} "
-                f"status={self.status_mode} guard={self.guard_mode} agent={self.agent_enabled} "
-                f"vc={self.vc_target} vault={self.vault_channel_id} vault_img={bool(self.vault_default_url)}",
+                f"snipe_watch={len(self.snipe_watch_users)} status={self.status_mode} guard={self.guard_mode} "
+                f"agent={self.agent_enabled} vc={self.vc_target} vault={self.vault_channel_id} vault_img={bool(self.vault_default_url)}",
                 flush=True,
             )
             if merge_existing:
@@ -1525,6 +1920,10 @@ class DeluxeBot(commands.Bot):
                     print(f"[DISCORD HTTP {e.status}] {getattr(e, 'text', '')[:140]}", flush=True)
                     return None
                 if e.status == 429:
+                    raw_ra = getattr(e, "retry_after", None)
+                    if raw_ra is not None and float(raw_ra) >= 120.0:
+                        self.trigger_route_failover(float(raw_ra), reason=f"REST 429 ({float(raw_ra):.0f}s)")
+                        return None
                     wait = _extract_retry_after(e, attempt) + random.uniform(0.25, 0.75)
                     print(f"[DISCORD 429] Sleeping {wait:.1f}s (try {attempt + 1}/{retries})", flush=True)
                     if wait >= 5.0:
@@ -1561,6 +1960,16 @@ class DeluxeBot(commands.Bot):
     def _is_dm_or_gc(self, channel) -> bool:
         return isinstance(channel, (discord.DMChannel, discord.GroupChannel))
 
+    def _channel_where_label(self, channel) -> str:
+        if isinstance(channel, discord.DMChannel):
+            rec = getattr(channel, "recipient", None)
+            return f"DM ({rec.display_name})" if rec else "DM"
+        if isinstance(channel, discord.GroupChannel):
+            return f"GC ({getattr(channel, 'name', None) or channel.id})"
+        g = getattr(channel, "guild", None)
+        ch_name = getattr(channel, "name", str(getattr(channel, "id", "?")))
+        return f"{g.name} / #{ch_name}" if g else f"#{ch_name}"
+
     def _cleanup_unused_media(self, candidate_paths: set[str]):
         still_used = {entry.get("media_file") for entry in self.global_slides.values() if entry.get("media_file")}
         for path in candidate_paths:
@@ -1569,6 +1978,76 @@ class DeluxeBot(commands.Bot):
                     os.remove(path)
                 except OSError:
                     pass
+
+    # --- GLOBAL ^snipe @user WATCH CACHE & VAULT DROPPER ---
+    def _record_watched_snipe_msg(self, message: discord.Message):
+        uid = message.author.id
+        if uid not in self.snipe_watch_users:
+            return
+        text = (message.content or "").strip()[:500]
+        att_urls = [a.proxy_url or a.url for a in (message.attachments or ())][:3]
+        stickers = [getattr(s, "name", "") for s in (getattr(message, "stickers", None) or ()) if getattr(s, "name", "")]
+        if not text and not att_urls and not stickers:
+            return
+        self.snipe_watch_users[uid] = message.author.display_name[:40]
+        rec = {
+            "uid": uid,
+            "author": message.author.display_name[:40],
+            "uname": getattr(message.author, "name", str(uid))[:32],
+            "orig": text,
+            "content": text,
+            "edited": False,
+            "attachments": att_urls,
+            "stickers": stickers,
+            "where": self._channel_where_label(message.channel)[:80],
+            "ch_id": message.channel.id,
+            "time": time.time(),
+        }
+        self.snipe_watch_cache[message.id] = rec
+        self.snipe_watch_cache.move_to_end(message.id)
+        if len(self.snipe_watch_cache) > 150:
+            self.snipe_watch_cache.popitem(last=False)
+
+    async def _drop_snipe_to_vault(self, rec: dict, msg_id: int):
+        if msg_id in self._sniped_dropped_ids or not self.vault_channel_id:
+            return
+        self._sniped_dropped_ids.append(msg_id)
+
+        ch = self.get_channel(self.vault_channel_id)
+        if ch is None:
+            ch = await self.safe_call(lambda: self.fetch_channel(self.vault_channel_id), retries=2)
+        if not ch or ch is True or not self._can_send_in(ch):
+            return
+
+        content = rec.get("content") or "[Attachment / Sticker only]"
+        orig = rec.get("orig") or ""
+        lived = format_ago(rec.get("time", time.time()))
+        lines = [
+            f"> **◈ ᴠᴀᴜʟᴛ ꜱɴɪᴘᴇ • {rec.get('author', 'Unknown')}** (`@{rec.get('uname', '?')}` • `{rec.get('uid')}`)",
+            f"> **Where:** `{rec.get('where', '?')}`  •  *deleted {lived} after sending*",
+        ]
+        if rec.get("edited") and orig and orig != content:
+            lines.append(f"> **Original:** {orig[:380]}")
+            lines.append(f"> **Before Delete:** {content[:380]}")
+        else:
+            lines.append(f"> **Deleted:** {content[:500]}")
+
+        for url in (rec.get("attachments") or [])[:3]:
+            lines.append(f"> **Media:** {url}")
+        if rec.get("stickers"):
+            lines.append(f"> **Stickers:** `{', '.join(rec['stickers'])}`")
+
+        body = "\n".join(lines)[:1950]
+        self.internal_outgoing[body] = self.internal_outgoing.get(body, 0) + 1
+        try:
+            await self.safe_call(lambda: ch.send(content=body), retries=2)
+        finally:
+            await asyncio.sleep(0.4)
+            cnt = self.internal_outgoing.get(body, 1) - 1
+            if cnt <= 0:
+                self.internal_outgoing.pop(body, None)
+            else:
+                self.internal_outgoing[body] = cnt
 
     # --- ZERO-ENV VC PERSISTENCE FALLBACK (PRIVATE DISCORD SELF-NOTE) ---
     async def save_vc_state_note(self, target: tuple[int | None, int] | None):
@@ -1765,15 +2244,10 @@ class DeluxeBot(commands.Bot):
 
         if not self.keep_online_loop.is_running():
             self.keep_online_loop.start()
-        gc.collect()
-        if _libc is not None:
-            try:
-                _libc.malloc_trim(0)
-            except Exception:
-                pass
+        trim_memory()
         self._sync_status_counters()
         print(
-            f"[+] 24/7 Online [{self.status_mode.upper()}]: "
+            f"[+] 24/7 Online [{self.status_mode.upper()}] via {route_mgr.label_for(self.route_idx)}: "
             f"{self.user} ({self.user.id}) | RAM={get_rss_mb()}MB",
             flush=True,
         )
@@ -1783,6 +2257,7 @@ class DeluxeBot(commands.Bot):
         uname = str(self.user) if self.user else "unknown"
         self.last_error = f"Disconnected at {ts} — awaiting auto-reconnect"
         BOT_STATUS["last_error"] = f"{uname}: {self.last_error}"
+        trim_memory()
         self._sync_status_counters()
         print(f"[DISCONNECT] {uname} lost Discord Gateway at {ts}", flush=True)
 
@@ -1792,6 +2267,7 @@ class DeluxeBot(commands.Bot):
         self.last_error = "none"
         if len(BOT_STATUS["ready_ids"]) >= BOT_STATUS["total"]:
             BOT_STATUS["last_error"] = "none"
+        trim_memory()
         self._sync_status_counters()
         print(f"[RESUMED] {uname} reconnected at {ts}", flush=True)
         await self._apply_presence()
@@ -1852,6 +2328,37 @@ class DeluxeBot(commands.Bot):
                 "time": time.time(),
             },
         )
+        # Fallback if a watched user's msg was in discord.py's cache but not yet popped
+        if message.author.id in self.snipe_watch_users and message.id not in self._sniped_dropped_ids:
+            rec = self.snipe_watch_cache.pop(message.id, None)
+            if rec is None:
+                rec = {
+                    "uid": message.author.id,
+                    "author": message.author.display_name[:40],
+                    "uname": getattr(message.author, "name", str(message.author.id))[:32],
+                    "orig": text,
+                    "content": text,
+                    "edited": False,
+                    "attachments": [att_url] if att_url else [],
+                    "stickers": [],
+                    "where": self._channel_where_label(message.channel)[:80],
+                    "ch_id": message.channel.id,
+                    "time": time.time(),
+                }
+            self._spawn(self._drop_snipe_to_vault(rec, message.id))
+
+    async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent):
+        """Guaranteed global delete catcher for ^snipe @user even with ultra-low max_messages=10."""
+        rec = self.snipe_watch_cache.pop(payload.message_id, None)
+        if rec is not None:
+            self._spawn(self._drop_snipe_to_vault(rec, payload.message_id))
+
+    async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent):
+        """Catches watched users' messages even when deleted by a server mod purge."""
+        for mid in list(payload.message_ids):
+            rec = self.snipe_watch_cache.pop(mid, None)
+            if rec is not None:
+                self._spawn(self._drop_snipe_to_vault(rec, mid))
 
     async def on_message_edit(self, before: discord.Message, after: discord.Message):
         if not before.author or before.author.id == self.user.id:
@@ -1870,6 +2377,11 @@ class DeluxeBot(commands.Bot):
                 "time": time.time(),
             },
         )
+        # Update watched user record so edit-then-delete shows BOTH original & edited text in vault
+        if after.id in self.snipe_watch_cache:
+            rec = self.snipe_watch_cache[after.id]
+            rec["content"] = new_text[:500]
+            rec["edited"] = True
 
     async def on_command_error(self, ctx, error):
         if isinstance(error, (commands.CommandNotFound, commands.CheckFailure)):
@@ -1881,7 +2393,7 @@ class DeluxeBot(commands.Bot):
 
     @tasks.loop(minutes=5)
     async def keep_online_loop(self):
-        """Keeps presence & VC locked, retries Upstash restore if needed, and prunes stale caches."""
+        """Keeps presence & VC locked, checks Direct recovery when on backup proxy, and prunes stale caches."""
         try:
             self._loop_tick += 1
             if self.is_ready():
@@ -1899,6 +2411,20 @@ class DeluxeBot(commands.Bot):
                     in_vc = bool(me and me.voice and me.voice.channel and me.voice.channel.id == c_id)
                     if guild is None or not in_vc:
                         await self.join_vc_raw(g_id, c_id)
+
+                # Silent 30-min Direct recovery probe while on a backup proxy -> saves Webshare 1GB cap
+                if self.route_idx >= 0:
+                    direct_recovered = await route_mgr.maybe_probe_direct_recovery()
+                    if direct_recovered and route_mgr.auto_failback:
+                        busy_slides = any(not t.done() for t in self.slide_workers.values())
+                        busy_agent = any(lk.locked() for lk in self.agent_locks.values())
+                        if not busy_slides and not busy_agent:
+                            print("[ROUTE AUTO-FAILBACK] Switching quietly back to DIRECT (Render Singapore)...", flush=True)
+                            route_mgr.request_route(-1)
+                            self._force_reconnect = True
+                            self._reconnect_delay = 3.0
+                            await self.close()
+                            return
             elif not self.is_closed():
                 self._not_ready_ticks += 1
                 if self._not_ready_ticks >= 3:
@@ -1930,6 +2456,11 @@ class DeluxeBot(commands.Bot):
                 self.slide_user_last_ts.pop(uid, None)
             for cid in [c for c, ts in self.slide_ch_last_ts.items() if mono_now - ts > 600.0]:
                 self.slide_ch_last_ts.pop(cid, None)
+
+            # Prune watched snipe messages older than 2 hours so cache stays crisp
+            stale_mids = [mid for mid, r in self.snipe_watch_cache.items() if now - r.get("time", 0.0) > 7200.0]
+            for mid in stale_mids:
+                self.snipe_watch_cache.pop(mid, None)
 
             self._sync_status_counters()
         except Exception as e:
@@ -2839,6 +3370,10 @@ class DeluxeBot(commands.Bot):
                 self._spawn(self._process_own_message(message))
             return
 
+        # Record watched ^snipe @user messages anywhere (servers, GCs, DMs) with ~0 RAM overhead
+        if message.author.id in self.snipe_watch_users:
+            self._record_watched_snipe_msg(message)
+
         react_map = self.active_reacts.get(message.channel.id)
         if react_map and message.author.id in react_map:
             self._enqueue_react(message, message.author.id, react_map[message.author.id])
@@ -2902,6 +3437,66 @@ class DeluxeBot(commands.Bot):
         async def _only_self_can_run(ctx):
             return self.user is not None and ctx.author.id == self.user.id
 
+        @self.command(aliases=["proxy", "net"])
+        async def route(ctx, action: str = "", arg: str = ""):
+            """^route | ^route direct | ^route next | ^route auto on|off"""
+            act = action.lower().strip()
+            if act in ("direct", "main", "sg"):
+                if self.route_idx == -1:
+                    return await self.flash_confirm(ctx.message, "ROUTE", "Already running on **DIRECT** (0 proxy BW).", delay=2.5)
+                ok, wait_s, detail = await route_mgr.probe_route(-1)
+                if not ok:
+                    return await self.flash_confirm(
+                        ctx.message,
+                        "DIRECT BLOCKED",
+                        f"Render Direct still blocked (`{detail}`). Staying on `{route_mgr.label_for(self.route_idx)}`.",
+                        delay=3.5,
+                    )
+                await self.flash_confirm(ctx.message, "ROUTE SWITCH", "Direct is clean — switching back to **DIRECT**...", delay=1.6)
+                route_mgr.request_route(-1)
+                self._force_reconnect = True
+                self._reconnect_delay = 2.0
+                await self.close()
+                return
+
+            if act in ("next", "backup", "proxy"):
+                nxt = route_mgr.next_backup_idx()
+                if nxt is None:
+                    return await self.flash_confirm(
+                        ctx.message,
+                        "NO BACKUP PROXIES",
+                        "Set `DISCORD_PROXIES` in Render Environment (`http://user:pass@ip:port,...`).",
+                        delay=3.5,
+                    )
+                await self.flash_confirm(ctx.message, "ROUTE SWITCH", f"Switching to `{route_mgr.label_for(nxt)}`...", delay=1.6)
+                route_mgr.request_route(nxt)
+                self._force_reconnect = True
+                self._reconnect_delay = 2.0
+                await self.close()
+                return
+
+            if act == "auto":
+                v = arg.lower().strip()
+                if v in ("on", "1", "true"):
+                    route_mgr.auto_failback = True
+                    self._schedule_persist()
+                    return await self.flash_confirm(ctx.message, "AUTO-FAILBACK • ON", "Will quietly return to DIRECT once Render clears.", delay=2.5)
+                if v in ("off", "0", "false"):
+                    route_mgr.auto_failback = False
+                    self._schedule_persist()
+                    return await self.flash_confirm(ctx.message, "AUTO-FAILBACK • OFF", "Will stay on active proxy until `^route direct`.", delay=2.5)
+                return await self.flash_confirm(ctx.message, "USAGE", "`^route auto on` or `^route auto off`.", delay=2.5)
+
+            d_cd = route_mgr.remaining_cooldown(-1)
+            d_txt = "CLEAN" if d_cd == 0 else f"429 cooldown ({d_cd}s)"
+            body = (
+                f"Active: `{route_mgr.label_for(self.route_idx)}` | RAM: `{get_rss_mb()}MB`\n"
+                f"> Direct: `{d_txt}` | Backups ready: `{route_mgr.ready_proxy_count()}/{len(route_mgr.proxies)}` | "
+                f"Auto-Failback: `{'ON' if route_mgr.auto_failback else 'OFF'}`\n"
+                "> Cmds: `^route direct`, `^route next`, `^route auto on|off`"
+            )
+            await self.flash_confirm(ctx.message, "PRIME ROUTE MONITOR", body, delay=5.5)
+
         @self.command(aliases=["st", "presence"])
         async def status(ctx, mode: str = ""):
             """^status dnd (red) | ^status online (green PC) — instant, zero-reconnect, safe"""
@@ -2935,7 +3530,6 @@ class DeluxeBot(commands.Bot):
             await self._apply_presence()
             label = "DND (Red)" if target == "dnd" else "Online (Green PC)"
             await self.flash_confirm(ctx.message, "STATUS UPDATED", f"Switched to **{label}**.", delay=1.8)
-
 
         @self.command(aliases=["roaststyle", "sstyle"])
         async def slidestyle(ctx, mode: str = ""):
@@ -3340,7 +3934,72 @@ class DeluxeBot(commands.Bot):
             await self.flash_confirm(ctx.message, "GUARD OFF", "Account guard stopped.")
 
         @self.command()
-        async def snipe(ctx):
+        async def snipe(ctx, *, args: str = ""):
+            """
+            ^snipe -> reveal last deleted message in this channel
+            ^snipe @user [or user_id] -> watch user GLOBALLY and drop anything they delete into ^vault
+            ^snipe list | ^snipe off @user | ^snipe clear -> manage watched users
+            """
+            arg_str = args.strip()
+            low = arg_str.lower()
+
+            if low == "list":
+                if not self.snipe_watch_users:
+                    return await self.flash_confirm(ctx.message, "VAULT SNIPE WATCH", "No users being tracked. Use `^snipe @user`.")
+                names = ", ".join(f"`{n}`" for n in list(self.snipe_watch_users.values())[:20])
+                return await self.flash_confirm(
+                    ctx.message,
+                    f"VAULT SNIPE WATCH ({len(self.snipe_watch_users)})",
+                    f"{names}\n> Buffered msgs: `{len(self.snipe_watch_cache)}` | Vault: `{self.vault_channel_id or 'NOT SET'}`",
+                    delay=6.0,
+                )
+
+            if low in ("clear", "clearall", "off all"):
+                self.snipe_watch_users.clear()
+                self.snipe_watch_cache.clear()
+                self._schedule_persist()
+                return await self.flash_confirm(ctx.message, "VAULT SNIPE CLEARED", "Stopped tracking all users.")
+
+            if low.startswith(("off ", "remove ", "del ", "stop ")):
+                return await unsnipe(ctx, args=arg_str.split(None, 1)[1])
+
+            # Check if user passed @mention(s), raw user ID(s), or replied with `^snipe track`
+            target_map: dict[int, str] = {}
+            for u in ctx.message.mentions:
+                if u.id != self.user.id:
+                    target_map[u.id] = u.display_name
+            no_mentions = re.sub(r"<@!?\d+>", "", arg_str)
+            for raw_id in re.findall(r"\b\d{17,20}\b", no_mentions):
+                uid = int(raw_id)
+                if uid != self.user.id and uid not in target_map:
+                    cached = self.get_user(uid)
+                    target_map[uid] = cached.display_name if cached else str(uid)
+            if not target_map and low in ("track", "watch", "add") and ctx.message.reference:
+                ref = await self.safe_call(lambda: ctx.channel.fetch_message(ctx.message.reference.message_id), retries=2)
+                if isinstance(ref, discord.Message) and ref.author.id != self.user.id:
+                    target_map[ref.author.id] = ref.author.display_name
+
+            if target_map:
+                for uid, uname in target_map.items():
+                    self.snipe_watch_users[uid] = uname[:40]
+                if len(self.snipe_watch_users) > 30:
+                    oldest = next(iter(self.snipe_watch_users))
+                    self.snipe_watch_users.pop(oldest, None)
+                self._schedule_persist()
+                added = ", ".join(target_map.values())
+                vault_note = (
+                    f"Deleted msgs anywhere -> Vault `{self.vault_channel_id}`"
+                    if self.vault_channel_id
+                    else "WARNING: Run `^vault` in your private channel first so drops can be sent!"
+                )
+                return await self.flash_confirm(
+                    ctx.message,
+                    "GLOBAL VAULT SNIPE LOCKED",
+                    f"Tracking `{added}` (Total: `{len(self.snipe_watch_users)}`)\n> {vault_note}",
+                    delay=3.5,
+                )
+
+            # Default behavior: reveal last deleted message in current channel
             data = self.sniped_msgs.get(ctx.channel.id)
             if not data:
                 return await self.flash_confirm(ctx.message, "SNIPE", "Nothing deleted in this chat recently.")
@@ -3349,6 +4008,47 @@ class DeluxeBot(commands.Bot):
             if data["attachment"]:
                 body += f"\n> Media: {data['attachment']}"
             await self.flash_confirm(ctx.message, "SNIPED", body, delay=10.0)
+
+        @self.command(aliases=["unwatchsnipe"])
+        async def unsnipe(ctx, *, args: str = ""):
+            """^unsnipe @user | ^unsnipe all — removes target(s) from global vault snipe watch"""
+            if not self.snipe_watch_users:
+                return await self.flash_confirm(ctx.message, "UNSNIPE", "No users are being vault-sniped.")
+
+            if args.lower().strip() in ("all", "clear"):
+                self.snipe_watch_users.clear()
+                self.snipe_watch_cache.clear()
+                self._schedule_persist()
+                return await self.flash_confirm(ctx.message, "UNSNIPE ALL", "Cleared all global vault snipe targets.")
+
+            remove_ids: set[int] = {u.id for u in ctx.message.mentions if u.id != self.user.id}
+            no_mentions = re.sub(r"<@!?\d+>", "", args)
+            for raw_id in re.findall(r"\b\d{17,20}\b", no_mentions):
+                remove_ids.add(int(raw_id))
+            if not remove_ids and ctx.message.reference:
+                ref = await self.safe_call(lambda: ctx.channel.fetch_message(ctx.message.reference.message_id), retries=2)
+                if isinstance(ref, discord.Message):
+                    remove_ids.add(ref.author.id)
+
+            if not remove_ids:
+                return await self.flash_confirm(ctx.message, "USAGE", "`^unsnipe @user` or `^unsnipe all`.", delay=3.0)
+
+            removed_names = []
+            for uid in remove_ids:
+                name = self.snipe_watch_users.pop(uid, None)
+                if name:
+                    removed_names.append(name)
+            for mid in [m for m, r in self.snipe_watch_cache.items() if r.get("uid") in remove_ids]:
+                self.snipe_watch_cache.pop(mid, None)
+            self._schedule_persist()
+
+            if not removed_names:
+                return await self.flash_confirm(ctx.message, "UNSNIPE", "User wasn't on vault snipe watch.")
+            await self.flash_confirm(
+                ctx.message,
+                "VAULT SNIPE REMOVED",
+                f"Stopped tracking `{', '.join(removed_names)}` | Remaining: `{len(self.snipe_watch_users)}`",
+            )
 
         @self.command(aliases=["esnipe"])
         async def editsnipe(ctx):
@@ -3417,11 +4117,12 @@ class DeluxeBot(commands.Bot):
         async def help_cmd(ctx):
             prefix = "-# ↪ Forwarded\n" if self._is_dm_or_gc(ctx.channel) else ""
             panel = (
-                f"{prefix}> **◈ ꜰᴏʀʙɪᴅ ᴅᴇʟᴜxᴇ ᴘᴀɴᴇʟ (`^`)**\n"
+                f"{prefix}> **◈ ꜰᴏʀʙɪᴅ ᴅᴇʟᴜxᴇ ᴘʀɪᴍᴇ (`^`)**\n"
                 "> ────────────────────\n"
                 "> **^status `dnd|online`** — Switch red DND or green PC status\n"
+                "> **^route `[direct|next|auto on|off]`** — Direct-first proxy failover monitor\n"
                 "> **^agent on `[reason]`** / **^agent off** — FORBID AI AGENT\n"
-                "> **^vault** — Reply to an image to lock your vault image\n"
+                "> **^vault** — Lock vault channel & optional default image\n"
                 "> **^aislide** / **^aislideping** `@u1` — Lifetime text packer\n"
                 "> **^aislidepraise** / **^aislidepraiseping** `@u1` — Packer + FORBID closer\n"
                 "> **^aislideimage** / **^aislideimageping** `@u1` — Packer + vault image\n"
@@ -3432,7 +4133,7 @@ class DeluxeBot(commands.Bot):
                 "> **^animate** / **^unanimate** — Live 9-font message morph\n"
                 "> **^aura `<text>`** — Luxury framed typographic drop\n"
                 "> **^guard** / **^guard font `[preset|mix]`** / **^unguard** — Symbol shield\n"
-                "> **^snipe** / **^editsnipe** — Reveal last deleted/edited msg\n"
+                "> **^snipe** / **^snipe `@u`** / **^unsnipe `@u`** / **^editsnipe** — Local + global vault snipe\n"
                 "> **^vc `<channel_id>`** / **^unvc** — 24/7 permanent VC lock\n"
                 "> **^purge `<amount>`** — Delete your last N messages"
             )
@@ -3451,16 +4152,23 @@ async def status_check(_):
     accounts = list(BOT_STATUS.get("accounts", {}).values())
     primary = accounts[0] if accounts else {}
     http_code = 200 if ready_count > 0 else 503
+    route_mgr.sync_status()
     return web.json_response(
         {
             "status": "OK" if ready_count > 0 else "DEGRADED",
+            "edition": "2027-prime",
             "ram_mb": get_rss_mb(),
             "ready": f"{ready_count}/{BOT_STATUS['total']}",
             "user": primary.get("user", "none"),
+            "route": BOT_STATUS["route"],
+            "proxies_ready": f"{BOT_STATUS['proxies_ready']}/{len(route_mgr.proxies)}",
+            "direct_cooldown_s": BOT_STATUS["direct_cooldown_s"],
+            "auto_failback": BOT_STATUS["auto_failback"],
             "status_mode": primary.get("status_mode", "dnd"),
             "slide_style": primary.get("slide_style", "off"),
             "slides": sum(a.get("slides", 0) for a in accounts),
             "reacts": sum(a.get("reacts", 0) for a in accounts),
+            "snipe_watch": sum(a.get("snipe_watch", 0) for a in accounts),
             "vault_img": primary.get("vault_img", False),
             "guard": primary.get("guard", "off"),
             "agent": any(a.get("agent", False) for a in accounts),
@@ -3474,29 +4182,87 @@ async def status_check(_):
 
 
 async def global_gc_loop():
+    """60s Anti-OOM Armor: trims glibc heap + Stage 1 Soft Trim (320MB) + Stage 2 Self-Heal (420MB)."""
     while True:
-        await asyncio.sleep(180)
-        gc.collect()
-        if _libc is not None:
-            try:
-                _libc.malloc_trim(0)
-            except Exception:
-                pass
+        await asyncio.sleep(60)
+        trim_memory()
+        rss = get_rss_mb()
+        if rss >= RAM_RECYCLE_MB:
+            print(f"[RAM SELF-HEAL] RSS={rss}MB >= {RAM_RECYCLE_MB}MB — recycling bot cleanly before 512MB OOM...", flush=True)
+            for bot in list(ACTIVE_BOTS):
+                try:
+                    await bot.persist_state()
+                    bot.soft_trim_caches()
+                    bot._force_reconnect = True
+                    bot._reconnect_delay = 5.0
+                    await bot.close()
+                except Exception as e:
+                    print(f"[RAM SELF-HEAL WARN] {e}", flush=True)
+            trim_memory()
+        elif rss >= RAM_SOFT_TRIM_MB:
+            print(f"[RAM SOFT-TRIM] RSS={rss}MB >= {RAM_SOFT_TRIM_MB}MB — flushing disposable caches...", flush=True)
+            for bot in list(ACTIVE_BOTS):
+                try:
+                    bot.soft_trim_caches()
+                except Exception:
+                    pass
+            print(f"[RAM SOFT-TRIM DONE] RSS now {get_rss_mb()}MB", flush=True)
+
+
+async def _boot_watchdog(bot: DeluxeBot, start_task: asyncio.Task, timeout_s: float = 75.0):
+    """Aborts a hung boot (dead proxy or silent library 429 sleep) so failover happens in seconds."""
+    await asyncio.sleep(timeout_s)
+    if not start_task.done() and not bot.is_ready() and not bot.is_closed():
+        bot.trigger_route_failover(600.0, reason=f"boot timeout ({timeout_s:.0f}s)")
 
 
 async def run_bot(token: str):
     retry_delay = 45
     while True:
-        bot = DeluxeBot()
+        route_idx, wait_all = await route_mgr.select_clean_route()
+        if wait_all > 0:
+            BOT_STATUS["last_error"] = (
+                f"All routes (Direct + {len(route_mgr.proxies)} proxies) blocked — "
+                f"retrying {route_mgr.label_for(route_idx)} in {wait_all:.0f}s"
+            )
+            print(f"[ROUTE WAIT] {BOT_STATUS['last_error']}", flush=True)
+            slept = 0.0
+            while slept < wait_all and route_mgr.forced_next_idx is None:
+                step = min(30.0, wait_all - slept)
+                await asyncio.sleep(step)
+                slept += step
+            continue
+
+        bot = DeluxeBot(route_idx=route_idx)
+        ACTIVE_BOTS.add(bot)
+        start_task = asyncio.create_task(bot.start(token))
+        bot._start_task = start_task
+        wd_task = asyncio.create_task(_boot_watchdog(bot, start_task, timeout_s=75.0))
+
         try:
-            print("[BOOT] Logging into Discord Gateway...", flush=True)
-            await bot.start(token)
+            print(
+                f"[BOOT] Logging into Discord Gateway via {route_mgr.label_for(route_idx)} "
+                f"(backups={route_mgr.ready_proxy_count()}/{len(route_mgr.proxies)})...",
+                flush=True,
+            )
+            await start_task
             if bot._force_reconnect:
-                wait = getattr(bot, "_reconnect_delay", 10.0)
+                wait = getattr(bot, "_reconnect_delay", 5.0)
                 print(f"[RECONNECT] Fresh IDENTIFY session in {wait:.0f}s...", flush=True)
                 await asyncio.sleep(wait)
                 continue
             return
+        except asyncio.CancelledError:
+            if bot._force_reconnect:
+                try:
+                    await bot.close()
+                except Exception:
+                    pass
+                wait = getattr(bot, "_reconnect_delay", 3.0)
+                print(f"[FAILOVER REBOOT] Switching route in {wait:.0f}s...", flush=True)
+                await asyncio.sleep(wait)
+                continue
+            raise
         except discord.LoginFailure as e:
             BOT_STATUS["last_error"] = "Invalid/revoked token — update DISCORD_TOKENS in Render"
             print(f"[!] Invalid token (not retrying): {e}", file=sys.stderr, flush=True)
@@ -3514,59 +4280,85 @@ async def run_bot(token: str):
                 except Exception:
                     pass
                 return
-            BOT_STATUS["last_error"] = f"Gateway closed ({getattr(e, 'code', '?')}) — retrying in 20s"
-            print(f"[AUTO-RETRY] Gateway closed ({getattr(e, 'code', '?')}): {e}. Retrying in 20s...", file=sys.stderr, flush=True)
+            BOT_STATUS["last_error"] = f"Gateway closed ({getattr(e, 'code', '?')}) — retrying in 15s"
+            print(f"[AUTO-RETRY] Gateway closed ({getattr(e, 'code', '?')}): {e}. Retrying in 15s...", file=sys.stderr, flush=True)
             try:
                 await bot.close()
             except Exception:
                 pass
-            await asyncio.sleep(20)
+            await asyncio.sleep(15)
             continue
         except discord.HTTPException as e:
-            if e.status == 429 or e.status >= 500:
-                wait = retry_delay if e.status == 429 else 20
-                BOT_STATUS["last_error"] = f"HTTP {e.status} — auto-retrying in {wait}s"
-                print(
-                    f"[AUTO-RETRY] Startup HTTP {e.status}. Retrying in {wait}s...",
-                    file=sys.stderr,
-                    flush=True,
-                )
+            if e.status == 429:
+                ra = getattr(e, "retry_after", None)
+                park_s = max(300.0, float(ra)) if ra else 1800.0
+                route_mgr.mark_blocked(route_idx, park_s, reason=f"startup HTTP 429 ({park_s:.0f}s)")
+                BOT_STATUS["last_error"] = f"{route_mgr.label_for(route_idx)} hit 429 — rotating to backup"
                 try:
                     await bot.close()
                 except Exception:
                     pass
-                await asyncio.sleep(wait)
-                if e.status == 429:
-                    retry_delay = min(retry_delay + 45, 300)
+                await asyncio.sleep(3)
+                continue
+            if e.status >= 500:
+                BOT_STATUS["last_error"] = f"HTTP {e.status} — auto-retrying in 20s"
+                print(f"[AUTO-RETRY] Startup HTTP {e.status}. Retrying in 20s...", file=sys.stderr, flush=True)
+                try:
+                    await bot.close()
+                except Exception:
+                    pass
+                await asyncio.sleep(20)
                 continue
             BOT_STATUS["last_error"] = f"HTTP {e.status}: {str(e)[:120]}"
             print(f"[!] Bot HTTP error: {e}", file=sys.stderr, flush=True)
             return
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
-            BOT_STATUS["last_error"] = f"Network error ({type(e).__name__}) — retrying in 20s"
-            print(f"[AUTO-RETRY] Network drop: {e}. Retrying in 20s...", file=sys.stderr, flush=True)
+            if route_idx >= 0:
+                route_mgr.mark_blocked(route_idx, 900.0, reason=f"proxy net err: {type(e).__name__}")
+                wait = 3
+            else:
+                wait = 15
+            BOT_STATUS["last_error"] = f"Network error ({type(e).__name__}) — retrying in {wait}s"
+            print(f"[AUTO-RETRY] Network drop on {route_mgr.label_for(route_idx)}: {e}. Retrying in {wait}s...", file=sys.stderr, flush=True)
+            try:
+                await bot.close()
+            except Exception:
+                pass
+            await asyncio.sleep(wait)
+            continue
+        except Exception as e:
+            err_name = type(e).__name__
+            if err_name == "RateLimited":
+                ra = getattr(e, "retry_after", 1800.0)
+                route_mgr.mark_blocked(route_idx, max(300.0, float(ra)), reason=f"RateLimited ({ra}s)")
+                try:
+                    await bot.close()
+                except Exception:
+                    pass
+                await asyncio.sleep(3)
+                continue
+            BOT_STATUS["last_error"] = f"{err_name}: {str(e)[:160]}"
+            print(f"[!] Bot start failed: {err_name}: {e}", file=sys.stderr, flush=True)
+            traceback.print_exc(file=sys.stderr)
             try:
                 await bot.close()
             except Exception:
                 pass
             await asyncio.sleep(20)
             continue
-        except Exception as e:
-            BOT_STATUS["last_error"] = f"{type(e).__name__}: {str(e)[:160]}"
-            print(f"[!] Bot start failed: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
-            traceback.print_exc(file=sys.stderr)
-            try:
-                await bot.close()
-            except Exception:
-                pass
-            await asyncio.sleep(30)
-            continue
+        finally:
+            if not wd_task.done():
+                wd_task.cancel()
+            ACTIVE_BOTS.discard(bot)
+            trim_memory()
 
 
 async def main():
     global http_session, sync_lock
     logging.basicConfig(level=logging.WARNING, stream=sys.stdout, format="[%(name)s] %(levelname)s: %(message)s")
-    logging.getLogger("discord.http").setLevel(logging.WARNING)
+    http_logger = logging.getLogger("discord.http")
+    http_logger.setLevel(logging.WARNING)
+    http_logger.addHandler(Cloudflare429LogHandler())
     sync_lock = asyncio.Lock()
 
     shutdown_event = asyncio.Event()
@@ -3592,7 +4384,11 @@ async def main():
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
-    print(f"[WEB] Listening on port {PORT}", flush=True)
+    print(
+        f"[WEB] Listening on port {PORT} | Edition=2027-PRIME | "
+        f"BackupProxies={len(route_mgr.proxies)} | LowBW={LOW_BW_MODE} | AutoFailback={route_mgr.auto_failback}",
+        flush=True,
+    )
 
     gc_task = asyncio.create_task(global_gc_loop())
     bot_tasks: list[asyncio.Task] = []
