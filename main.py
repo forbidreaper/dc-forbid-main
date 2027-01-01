@@ -1459,6 +1459,7 @@ class DeluxeBot(commands.Bot):
         self.route_idx: int = route_idx
         self._start_task: asyncio.Task | None = None
         self._failover_triggered: bool = False
+        self._closing: bool = False
 
         proxy_url, proxy_auth = route_mgr.route_tuple(route_idx)
         bot_kwargs: dict = {
@@ -1585,7 +1586,29 @@ class DeluxeBot(commands.Bot):
         if self._start_task and not self._start_task.done():
             self._start_task.cancel()
         elif not self.is_closed():
-            self._spawn(self.close())
+            asyncio.create_task(self.close())
+
+    def request_reconnect(self, delay: float = 3.0, reason: str = ""):
+        """Safely schedules a full clean close & reconnect from ANY task (including keep_online_loop)."""
+        if self._closing:
+            return
+        self._force_reconnect = True
+        self._reconnect_delay = delay
+        if self.keep_online_loop.is_running():
+            self.keep_online_loop.stop()
+
+        async def _do_close():
+            try:
+                await asyncio.wait_for(self.close(), timeout=12.0)
+            except Exception as e:
+                print(f"[RECONNECT CLOSE WARN] {reason}: {type(e).__name__}: {e}", flush=True)
+            # Guarantee run_bot() wakes up even if discord.py's start_task lingered
+            if self._start_task and not self._start_task.done():
+                await asyncio.sleep(1.5)
+                if not self._start_task.done():
+                    self._start_task.cancel()
+
+        asyncio.create_task(_do_close())
 
     def soft_trim_caches(self):
         """Stage 1 Anti-OOM trim: clears disposable RAM caches while staying online."""
@@ -1670,18 +1693,25 @@ class DeluxeBot(commands.Bot):
         return task
 
     async def close(self):
+        if self._closing:
+            return
+        self._closing = True
         ACTIVE_BOTS.discard(self)
-        if self.keep_online_loop.is_running():
-            self.keep_online_loop.cancel()
-        if self.animate_task and not self.animate_task.done():
-            self.animate_task.cancel()
         me = asyncio.current_task()
+        if self.keep_online_loop.is_running():
+            loop_task = self.keep_online_loop.get_task()
+            if loop_task is not None and loop_task is not me:
+                self.keep_online_loop.cancel()
+            else:
+                self.keep_online_loop.stop()
+        if self.animate_task and not self.animate_task.done() and self.animate_task is not me:
+            self.animate_task.cancel()
         to_cancel = [t for t in list(self.bg_tasks) if t is not me and not t.done()]
         for t in to_cancel:
             t.cancel()
         if to_cancel:
             await asyncio.gather(*to_cancel, return_exceptions=True)
-        if self._persist_debounce_task and not self._persist_debounce_task.done():
+        if self._persist_debounce_task and not self._persist_debounce_task.done() and self._persist_debounce_task is not me:
             self._persist_debounce_task.cancel()
         self.bg_tasks.clear()
         self.slide_workers.clear()
@@ -1689,7 +1719,10 @@ class DeluxeBot(commands.Bot):
         self.react_queues.clear()
         if self.user:
             BOT_STATUS["ready_ids"].discard(self.user.id)
-        await super().close()
+        try:
+            await asyncio.wait_for(super().close(), timeout=10.0)
+        except Exception as e:
+            print(f"[CLOSE WARN] {type(e).__name__}: {e}", flush=True)
         trim_memory()
 
     def _sync_status_counters(self):
@@ -2220,9 +2253,7 @@ class DeluxeBot(commands.Bot):
         await asyncio.sleep(90)
         if not self.is_closed() and self.guilds and self.last_dispatch_ts < resumed_at:
             print("[WATCHDOG] Zombie RESUME detected (0 events in 90s) — forcing fresh login...", flush=True)
-            self._force_reconnect = True
-            self._reconnect_delay = 10.0
-            await self.close()
+            self.request_reconnect(delay=10.0, reason="zombie resume")
 
     async def on_ready(self):
         BOT_STATUS["ready_ids"].add(self.user.id)
@@ -2420,19 +2451,19 @@ class DeluxeBot(commands.Bot):
                         busy_agent = any(lk.locked() for lk in self.agent_locks.values())
                         if not busy_slides and not busy_agent:
                             print("[ROUTE AUTO-FAILBACK] Switching quietly back to DIRECT (Render Singapore)...", flush=True)
+                            try:
+                                await self.persist_state()
+                            except Exception:
+                                pass
                             route_mgr.request_route(-1)
-                            self._force_reconnect = True
-                            self._reconnect_delay = 3.0
-                            await self.close()
+                            self.request_reconnect(delay=3.0, reason="auto-failback to DIRECT")
                             return
             elif not self.is_closed():
                 self._not_ready_ticks += 1
                 if self._not_ready_ticks >= 3:
                     print("[WATCHDOG] Gateway stalled (not ready for 15m) — forcing fresh login...", flush=True)
                     self._not_ready_ticks = 0
-                    self._force_reconnect = True
-                    self._reconnect_delay = 10.0
-                    await self.close()
+                    self.request_reconnect(delay=10.0, reason="gateway stalled")
                     return
 
             now = time.time()
@@ -3453,10 +3484,9 @@ class DeluxeBot(commands.Bot):
                         delay=3.5,
                     )
                 await self.flash_confirm(ctx.message, "ROUTE SWITCH", "Direct is clean — switching back to **DIRECT**...", delay=1.6)
+                await self.persist_state()
                 route_mgr.request_route(-1)
-                self._force_reconnect = True
-                self._reconnect_delay = 2.0
-                await self.close()
+                self.request_reconnect(delay=2.0, reason="manual ^route direct")
                 return
 
             if act in ("next", "backup", "proxy"):
@@ -3469,10 +3499,9 @@ class DeluxeBot(commands.Bot):
                         delay=3.5,
                     )
                 await self.flash_confirm(ctx.message, "ROUTE SWITCH", f"Switching to `{route_mgr.label_for(nxt)}`...", delay=1.6)
+                await self.persist_state()
                 route_mgr.request_route(nxt)
-                self._force_reconnect = True
-                self._reconnect_delay = 2.0
-                await self.close()
+                self.request_reconnect(delay=2.0, reason="manual ^route next")
                 return
 
             if act == "auto":
@@ -4193,9 +4222,7 @@ async def global_gc_loop():
                 try:
                     await bot.persist_state()
                     bot.soft_trim_caches()
-                    bot._force_reconnect = True
-                    bot._reconnect_delay = 5.0
-                    await bot.close()
+                    bot.request_reconnect(delay=5.0, reason="RAM self-heal")
                 except Exception as e:
                     print(f"[RAM SELF-HEAL WARN] {e}", flush=True)
             trim_memory()
