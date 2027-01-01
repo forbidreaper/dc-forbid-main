@@ -61,6 +61,8 @@ RAW_PROXIES = ",".join(
     p for p in (os.getenv("DISCORD_PROXIES", ""), os.getenv("DISCORD_PROXY", "")) if p.strip()
 )
 LOW_BW_MODE = os.getenv("LOW_BW_MODE", "0").strip().lower() in ("1", "true", "yes", "on")
+PROXY_LOW_BW_DEFAULT = os.getenv("PROXY_LOW_BW", "1").strip().lower() not in ("0", "false", "no", "off")
+PROXY_MAX_UPLOAD_BYTES = 250 * 1024  # Skip >250KB raw server uploads ONLY while on backup proxy (Direct stays 8MB)
 AUTO_FAILBACK_DIRECT_DEFAULT = os.getenv("AUTO_FAILBACK_DIRECT", "1").strip().lower() not in ("0", "false", "no", "off")
 
 # Soft & self-heal RAM thresholds for Render Free 512MB container
@@ -117,6 +119,7 @@ BOT_STATUS = {
     "proxies_ready": 0,
     "direct_cooldown_s": 0,
     "auto_failback": AUTO_FAILBACK_DIRECT_DEFAULT,
+    "proxy_low_bw": PROXY_LOW_BW_DEFAULT,
 }
 
 
@@ -177,6 +180,7 @@ class RouteManager:
         self.active_idx: int = -1
         self.forced_next_idx: int | None = None
         self.auto_failback: bool = AUTO_FAILBACK_DIRECT_DEFAULT
+        self.proxy_low_bw: bool = PROXY_LOW_BW_DEFAULT
         self.direct_confirmed_clean: bool = False
         self._last_direct_probe_ts: float = 0.0
 
@@ -227,6 +231,7 @@ class RouteManager:
         BOT_STATUS["proxies_ready"] = self.ready_proxy_count()
         BOT_STATUS["direct_cooldown_s"] = self.remaining_cooldown(-1)
         BOT_STATUS["auto_failback"] = self.auto_failback
+        BOT_STATUS["proxy_low_bw"] = self.proxy_low_bw
 
     def request_route(self, target_idx: int):
         """Schedules an explicit manual switch (e.g. ^route direct or ^route next)."""
@@ -319,13 +324,13 @@ class RouteManager:
         return soonest_idx, wait_rem
 
     async def maybe_probe_direct_recovery(self) -> bool:
-        """Called from keep_online_loop while on a backup proxy: checks Direct every 30 min (~1 KB)."""
+        """Called from keep_online_loop while on a backup proxy: checks Direct every 10 min (~1 KB on Direct, 0 KB on Webshare)."""
         if self.active_idx == -1:
             return False
         now = time.monotonic()
         if self.is_blocked(-1, now):
             return False
-        if (now - self._last_direct_probe_ts) < 1800.0:
+        if (now - self._last_direct_probe_ts) < 600.0:
             return False
         self._last_direct_probe_ts = now
         ok, wait_s, detail = await self.probe_route(-1)
@@ -1485,7 +1490,9 @@ class DeluxeBot(commands.Bot):
             bot_kwargs["proxy"] = proxy_url
             if proxy_auth and _http_supports_param("proxy_auth"):
                 bot_kwargs["proxy_auth"] = proxy_auth
-        if LOW_BW_MODE and (
+        self.low_bw_active: bool = bool(LOW_BW_MODE or (route_idx >= 0 and route_mgr.proxy_low_bw))
+        self._subscribed_guilds: set[int] = set()
+        if self.low_bw_active and (
             "guild_subscriptions" in client_params
             or "guild_subscriptions" in init_params
             or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in client_params.values())
@@ -1625,6 +1632,22 @@ class DeluxeBot(commands.Bot):
             self.internal_outgoing.clear()
         trim_memory()
 
+    async def _ensure_guild_subscribed(self, guild):
+        """When Proxy-Saver (guild_subscriptions=False) is active, selectively subscribe ONLY to guilds you actually use."""
+        if not self.low_bw_active or guild is None or guild.id in self._subscribed_guilds:
+            return
+        sub_fn = getattr(guild, "subscribe", None)
+        if not callable(sub_fn):
+            return
+        self._subscribed_guilds.add(guild.id)
+        if len(self._subscribed_guilds) > 15:
+            self._subscribed_guilds.clear()
+            self._subscribed_guilds.add(guild.id)
+        try:
+            await asyncio.wait_for(sub_fn(), timeout=8.0)
+        except Exception:
+            pass
+
     async def process_commands(self, message: discord.Message):
         if not self.user or message.author.id != self.user.id:
             return
@@ -1632,6 +1655,8 @@ class DeluxeBot(commands.Bot):
         cmd_word = raw.split(None, 1)[0].lower() if raw else ""
         if cmd_word in self.all_commands:
             print(f"[CMD] {message.content[:60]} (ch={message.channel.id})", flush=True)
+            if self.low_bw_active and getattr(message, "guild", None) is not None:
+                self._spawn(self._ensure_guild_subscribed(message.guild))
         await super().process_commands(message)
 
     # --- GATEWAY-ONLY PRESENCE HELPER (ZERO REST CALLS / NO 401 ON BOOT) ---
@@ -1797,6 +1822,7 @@ class DeluxeBot(commands.Bot):
             "status_mode": self.status_mode,
             "slide_markdown": self.slide_markdown,
             "auto_failback": route_mgr.auto_failback,
+            "proxy_low_bw": route_mgr.proxy_low_bw,
         }
         await state_store.save(f"state:{self.user.id}", snapshot)
 
@@ -1877,6 +1903,8 @@ class DeluxeBot(commands.Bot):
                     self.slide_markdown = s_md
                 if "auto_failback" in loaded:
                     route_mgr.auto_failback = bool(loaded.get("auto_failback", True))
+                if "proxy_low_bw" in loaded:
+                    route_mgr.proxy_low_bw = bool(loaded.get("proxy_low_bw", True))
 
             raw_reacts = loaded.get("active_reacts") or {}
             if isinstance(raw_reacts, dict):
@@ -3192,7 +3220,14 @@ class DeluxeBot(commands.Bot):
                 elif can_attach:
                     use_default = bool(slide.get("use_vault_image") or slide.get("smart_image"))
                     tag = f"vault_{self.vault_default_msg_id or 'default'}" if use_default else f"slide_{slide.get('vault_msg_id') or abs(hash(fresh_url))}"
-                    media_file = await self._get_cached_media_file(fresh_url, tag)
+                    cand_file = await self._get_cached_media_file(fresh_url, tag)
+                    if cand_file and self.route_idx >= 0 and route_mgr.proxy_low_bw:
+                        try:
+                            if os.path.getsize(cand_file) > PROXY_MAX_UPLOAD_BYTES:
+                                cand_file = None  # Protect Webshare 1GB cap from heavy server image uploads
+                        except OSError:
+                            pass
+                    media_file = cand_file
 
         return f"{header_prefix}{ping}{styled_roast}{media_suffix}", media_file
 
@@ -3516,13 +3551,36 @@ class DeluxeBot(commands.Bot):
                     return await self.flash_confirm(ctx.message, "AUTO-FAILBACK • OFF", "Will stay on active proxy until `^route direct`.", delay=2.5)
                 return await self.flash_confirm(ctx.message, "USAGE", "`^route auto on` or `^route auto off`.", delay=2.5)
 
+            if act in ("saver", "lowbw"):
+                v = arg.lower().strip()
+                if v in ("on", "1", "true"):
+                    route_mgr.proxy_low_bw = True
+                    self._schedule_persist()
+                    return await self.flash_confirm(
+                        ctx.message,
+                        "PROXY SAVER • ON",
+                        "DIRECT stays 100% full quality; backup proxies auto-mute idle mega-servers & >250KB uploads.",
+                        delay=3.2,
+                    )
+                if v in ("off", "0", "false"):
+                    route_mgr.proxy_low_bw = False
+                    self._schedule_persist()
+                    return await self.flash_confirm(
+                        ctx.message,
+                        "PROXY SAVER • OFF",
+                        "Backup proxies will run full subscriptions & uploads (uses more Webshare bandwidth).",
+                        delay=3.2,
+                    )
+                return await self.flash_confirm(ctx.message, "USAGE", "`^route saver on` or `^route saver off`.", delay=2.5)
+
             d_cd = route_mgr.remaining_cooldown(-1)
             d_txt = "CLEAN" if d_cd == 0 else f"429 cooldown ({d_cd}s)"
+            bw_tag = "PROXY-SAVER" if self.low_bw_active else "FULL-QUALITY"
             body = (
-                f"Active: `{route_mgr.label_for(self.route_idx)}` | RAM: `{get_rss_mb()}MB`\n"
-                f"> Direct: `{d_txt}` | Backups ready: `{route_mgr.ready_proxy_count()}/{len(route_mgr.proxies)}` | "
-                f"Auto-Failback: `{'ON' if route_mgr.auto_failback else 'OFF'}`\n"
-                "> Cmds: `^route direct`, `^route next`, `^route auto on|off`"
+                f"Active: `{route_mgr.label_for(self.route_idx)}` (`{bw_tag}`) | RAM: `{get_rss_mb()}MB`\n"
+                f"> Direct: `{d_txt}` | Backups: `{route_mgr.ready_proxy_count()}/{len(route_mgr.proxies)}` | "
+                f"Auto-Failback: `{'ON' if route_mgr.auto_failback else 'OFF'}` | Proxy-Saver: `{'ON' if route_mgr.proxy_low_bw else 'OFF'}`\n"
+                "> Cmds: `^route direct`, `^route next`, `^route auto on|off`, `^route saver on|off`"
             )
             await self.flash_confirm(ctx.message, "PRIME ROUTE MONITOR", body, delay=5.5)
 
@@ -4193,6 +4251,7 @@ async def status_check(_):
             "proxies_ready": f"{BOT_STATUS['proxies_ready']}/{len(route_mgr.proxies)}",
             "direct_cooldown_s": BOT_STATUS["direct_cooldown_s"],
             "auto_failback": BOT_STATUS["auto_failback"],
+            "proxy_low_bw": BOT_STATUS["proxy_low_bw"],
             "status_mode": primary.get("status_mode", "dnd"),
             "slide_style": primary.get("slide_style", "off"),
             "slides": sum(a.get("slides", 0) for a in accounts),
@@ -4413,7 +4472,7 @@ async def main():
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
     print(
         f"[WEB] Listening on port {PORT} | Edition=2027-PRIME | "
-        f"BackupProxies={len(route_mgr.proxies)} | LowBW={LOW_BW_MODE} | AutoFailback={route_mgr.auto_failback}",
+        f"BackupProxies={len(route_mgr.proxies)} | LowBW={LOW_BW_MODE} | ProxySaver={route_mgr.proxy_low_bw} | AutoFailback={route_mgr.auto_failback}",
         flush=True,
     )
 
